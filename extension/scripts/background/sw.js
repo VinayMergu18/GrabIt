@@ -79,11 +79,28 @@ const streamStoreReady = chrome.storage.session.get(STREAM_STORE_KEY).then(resul
 }).catch(error => console.debug('[Stream store] restore failed:', error));
 const offlineQueueReady = chrome.storage.session.get(OFFLINE_QUEUE_KEY).then(result => {
   for (const job of result[OFFLINE_QUEUE_KEY] || []) if (job?.id) offlineStreamJobs.set(job.id, job);
+  let interruptedJob = false;
   for (const job of offlineStreamJobs.values()) {
     if (job.browserDownloadId != null && job.status === 'downloading') {
       void syncOfflineBrowserDownload(job.id);
+    } else if (job.status === 'downloading') {
+      if (job.workerDownloadId) {
+        try {
+          vdownChannel.postMessage({
+            channel: 2,
+            msg: { name: 'abort_download', data: { download_id: job.workerDownloadId } }
+          });
+        } catch (error) {
+          console.warn('[Stream queue] Could not stop an orphaned worker task:', error);
+        }
+      }
+      job.status = 'failed';
+      job.error = 'Stream processing was interrupted when GrabIt restarted. Retry the download.';
+      job.progress = { ...job.progress, detail: 'Interrupted — retry available' };
+      interruptedJob = true;
     }
   }
+  if (interruptedJob) publishOfflineQueue();
 }).catch(error => console.debug('[Offline queue] restore failed:', error));
 
 function persistStreamStore() {
@@ -157,6 +174,7 @@ async function syncOfflineBrowserDownload(jobId) {
 // underlying network request finishes (see onCompleted/onErrorOccurred).
 const requestHeaders = new Map();
 let vdownWorkerReady = null;
+let vdownReadyReject = null;
 const vdownWaiters = new Map();
 const opfsBlobWaiters = new Map();
 let vdownTaskChain = Promise.resolve();
@@ -995,32 +1013,16 @@ const vdownChannel = new BroadcastChannel('worker_service');
 
 // -------------------------------------------------------
 vdownChannel.addEventListener('message', event => {
-// console.log('[VDown MESSAGE]', JSON.stringify(event.data, null, 2));
-console.log(
-  '[VDown MESSAGE]',
-  JSON.stringify(event.data, null, 2)
-);
-
-if (event.data?.msg?.name === 'download_error') {
-  console.error(
-    '[VDown DOWNLOAD ERROR]',
-    JSON.stringify(event.data, null, 2)
-  );
-} else if (event.data?.msg?.name === 'download_result') {
-  console.debug(
-    '[VDown DOWNLOAD RESULT]',
-    JSON.stringify(event.data, null, 2)
-  );
-}
   if (event.data?.channel !== 3) return;
-// -------------------------------------------------------
 
   const message = event.data.msg;
   if (message?.name === 'worker_host_error') {
+    const error = message.data?.error || 'The stream worker stopped unexpectedly. Retry the download.';
+    vdownReadyReject?.(new Error(error));
     vdownWorkerReady = null;
     for (const [downloadId, waiter] of vdownWaiters) {
       vdownWaiters.delete(downloadId);
-      waiter.reject(new Error(message.data?.error || 'The stream worker stopped unexpectedly. Retry the download.'));
+      waiter.reject(new Error(error));
     }
     return;
   }
@@ -1077,20 +1079,14 @@ if (
 ) {
   const waiter = vdownWaiters.get(id);
   if (!waiter) {
-    console.warn('[GrabIt] Received final worker message for unknown download:', {
+    console.warn('[GrabIt] Received a final worker message for an unknown download:', {
       downloadId: id,
-      message
+      name: message.name
     });
     return;
   }
 
   vdownWaiters.delete(id);
-
-  console.log('[GrabIt] FINAL WORKER RESULT:', {
-    downloadId: id,
-    name: message.name,
-    data: message.data
-  });
 
   if (message.name === 'download_result') {
     waiter.resolve(message.data);
@@ -1122,11 +1118,7 @@ if (
     }
   }
 
-  console.error('[GrabIt] LibAV worker DOWNLOAD ERROR:', {
-    downloadId: id,
-    error: errorText,
-    rawMessage: message
-  });
+  console.error('[GrabIt] LibAV worker download failed:', { downloadId: id, error: errorText });
 
   waiter.reject(new Error(errorText));
 }
@@ -1164,25 +1156,47 @@ async function ensureStreamWorkerHost() {
 
 async function ensureVdownWorker() {
   if (vdownWorkerReady) return vdownWorkerReady;
-  vdownWorkerReady = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      vdownChannel.removeEventListener('message', ready);
-      reject(new Error('LibAV worker did not start. Confirm the stream-worker files are installed.'));
-    }, 10_000);
-    const ready = event => {
-      if (event.data?.channel === 3 && event.data?.msg?.name === 'is_ready_success') {
-        clearTimeout(timer); vdownChannel.removeEventListener('message', ready); resolve();
-      }
-    };
-    vdownChannel.addEventListener('message', ready);
-  });
-  try {
+
+  const readiness = (async () => {
     await ensureStreamWorkerHost();
-    // Same handshake used by VDown. It also handles the case where the worker
-    // was created before this service worker woke up.
-    vdownChannel.postMessage({ channel: 2, msg: { name: 'is_ready', data: null } });
-    return await vdownWorkerReady;
-  } catch (error) { vdownWorkerReady = null; throw error; }
+    return new Promise((resolve, reject) => {
+      const finish = (callback, value) => {
+        clearTimeout(timer);
+        vdownChannel.removeEventListener('message', ready);
+        vdownReadyReject = null;
+        callback(value);
+      };
+      const failReadiness = error => finish(reject, error);
+      const timer = setTimeout(() => {
+        failReadiness(new Error('LibAV worker did not start. Confirm the stream-worker files are installed.'));
+      }, 10_000);
+      const ready = event => {
+        if (event.data?.channel === 3 && event.data?.msg?.name === 'is_ready_success') {
+          finish(resolve);
+        }
+      };
+      vdownChannel.addEventListener('message', ready);
+      vdownReadyReject = failReadiness;
+      try {
+        // The host recreates a worker that failed while its offscreen document
+        // remained alive. A handshake on every task also detects stale workers.
+        vdownChannel.postMessage({ channel: 2, msg: { name: 'restart_worker', data: null } });
+        vdownChannel.postMessage({ channel: 2, msg: { name: 'is_ready', data: null } });
+      } catch (error) {
+        failReadiness(error);
+      }
+    });
+  })();
+  vdownWorkerReady = readiness;
+
+  try {
+    await readiness;
+  } catch (error) {
+    if (vdownWorkerReady === readiness) vdownWorkerReady = null;
+    throw error;
+  } finally {
+    if (vdownWorkerReady === readiness) vdownWorkerReady = null;
+  }
 }
 
 async function vdownDownloadNow(args, onProgress) {
@@ -1298,8 +1312,6 @@ async function workerDownloadUrl(result) {
     typeof result.internal_filename === 'string' &&
     result.internal_filename.trim()
   ) {
-    console.log('[GrabIt] Using OPFS output:', result.internal_filename);
-
     return await opfsBlobUrl(result.internal_filename);
   }
 
@@ -1309,8 +1321,6 @@ async function workerDownloadUrl(result) {
     typeof result.internal_bloburl === 'string' &&
     result.internal_bloburl
   ) {
-    console.log('[GrabIt] Using worker Blob URL');
-
     return result.internal_bloburl;
   }
 
@@ -1668,17 +1678,6 @@ async function offlineStreamDownload(tabId, streamUrl, variantId, jobId = `strea
   let extension;
   let workerBlobUrl = null;
 
-  console.log('[GrabIt] OFFLINE STREAM INPUT', {
-    tabId,
-    streamUrl,
-    streamType: stream.type,
-    variantId,
-    variant,
-    streamHeaders: headers,
-    streamVariants: stream.variants,
-    hasAudioUrl: Boolean(variant?.audioUrl)
-  });
-
   try {
     // ============================================================
     // HLS
@@ -1731,11 +1730,6 @@ async function offlineStreamDownload(tabId, streamUrl, variantId, jobId = `strea
         cache: 'default',
         duration: 'unknown'
       };
-
-      console.log(
-        '[GrabIt] HLS DOWNLOAD ARGS',
-        downloadArgs
-      );
 
       const result =
         await vdownDownload(
@@ -1790,11 +1784,6 @@ async function offlineStreamDownload(tabId, streamUrl, variantId, jobId = `strea
         throttle: false,
         cache: 'default'
       };
-
-      console.log(
-        '[GrabIt] DASH DOWNLOAD ARGS',
-        downloadArgs
-      );
 
       const result =
         await vdownDownload(
@@ -1892,11 +1881,6 @@ async function offlineStreamDownload(tabId, streamUrl, variantId, jobId = `strea
         throttle: false,
         cache: 'default'
       };
-
-      console.log(
-        '[GrabIt] DIRECT DOWNLOAD ARGS',
-        downloadArgs
-      );
 
       const result =
         await vdownDownload(

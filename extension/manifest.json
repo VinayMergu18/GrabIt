@@ -100,6 +100,19 @@
     {
       "all_frames": true,
       "js": [
+        "scripts/content/detectors/chaturbate.js"
+      ],
+      "matches": [
+        "*://*.chaturbate.com/*",
+        "*://*.chaturbate.eu/*",
+        "*://*.chaturbate.global/*"
+      ],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": [
         "scripts/content/detectors/vimeo.js"
       ],
       "matches": [

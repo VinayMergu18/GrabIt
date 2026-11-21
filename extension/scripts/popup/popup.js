@@ -453,22 +453,10 @@ savePlaylistProgress(state.currentTabId, msg.playlistId, {
     mergeQueues();
     renderQueue();
     updateQueueBadge();
+    syncStreamCardsFromQueue();
   }
   if (msg.type === 'stream_download_progress' && state.activeTab === 'streams') {
-    const p = msg.progress || {};
-    const cards = [...document.querySelectorAll('.stream-card')];
-    const card = cards.find(item => item.dataset.streamUrl === msg.streamUrl);
-    const bar = card?.querySelector('.stream-progress-bar');
-    if (bar) {
-      const percent = p.percent?.is_known ? Math.round(p.percent.value) :
-        (p.total ? Math.round((Number(p.completed || 0) * 100) / Number(p.total)) : null);
-      bar.style.display = 'block';
-      if (Number.isFinite(percent)) bar.querySelector('.stream-progress-fill').style.width = `${Math.max(0, Math.min(100, percent))}%`;
-      const label = bar.querySelector('.stream-progress-text');
-      if (label) label.textContent = p.total ? `${p.completed || 0}/${p.total} segments` : (p.phase || 'Downloading…');
-    }
-    if (p.phase === 'downloading' && p.total) toast(`Downloading segment ${p.completed}/${p.total}`);
-    if (p.phase === 'complete') toast('Browser download started', 'success');
+    updateStreamCardProgress(msg.streamUrl, msg.progress || {});
   }
   if (msg.type === 'stream_preview_error' && state.activeTab === 'streams') {
     // Keep this short; the detailed error remains in the extension service
@@ -476,6 +464,17 @@ savePlaylistProgress(state.currentTabId, msg.playlistId, {
     toast('Preview unavailable for this stream', 'error');
   }
 }
+
+chrome.runtime.onMessage.addListener(message => {
+  if ([
+    'streams_updated',
+    'offline_queue_update',
+    'stream_download_progress',
+    'stream_preview_error'
+  ].includes(message?.type)) {
+    handleWSMessage(message);
+  }
+});
 
 // ── Tab switching ─────────────────────────────────────────────────────────────
 function initTabs() {
@@ -1342,10 +1341,16 @@ function renderStreams(container, streams) {
       const streamIndex = btn.dataset.streamIndex;
       if (!jobId) { toast('Cannot cancel', 'error'); return; }
       try {
-        await new Promise(resolve => chrome.runtime.sendMessage(
-          { type: 'OFFLINE_STREAM_QUEUE_ACTION', action: 'cancel', id: jobId },
-          resolve
-        ));
+        await new Promise((resolve, reject) => {
+          chrome.runtime.sendMessage(
+            { type: 'OFFLINE_STREAM_QUEUE_ACTION', action: 'cancel', id: jobId },
+            result => {
+              if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+              else if (!result?.ok) reject(new Error(result?.error || 'The stream download could not be cancelled.'));
+              else resolve(result);
+            }
+          );
+        });
         toast('Cancelled', 'success');
         const card = container.querySelector(`.stream-card[data-stream-index="${streamIndex}"]`);
         const downloadBtn = card?.querySelector('.stream-download');
@@ -1402,6 +1407,65 @@ function renderStreams(container, streams) {
       loadStoredStreamPreview(video);
     }
   });
+  syncStreamCardsFromQueue();
+}
+
+function updateStreamCardProgress(streamUrl, progress) {
+  const card = [...document.querySelectorAll('.stream-card')]
+    .find(item => item.dataset.streamUrl === streamUrl);
+  const bar = card?.querySelector('.stream-progress-bar');
+  if (!bar) return;
+
+  const percent = progress.percent?.is_known
+    ? Math.round(progress.percent.value)
+    : progress.total
+      ? Math.round((Number(progress.completed || 0) * 100) / Number(progress.total))
+      : null;
+  bar.style.display = 'block';
+  if (Number.isFinite(percent)) {
+    bar.querySelector('.stream-progress-fill').style.width =
+      `${Math.max(0, Math.min(100, percent))}%`;
+  }
+  const label = bar.querySelector('.stream-progress-text');
+  if (label) {
+    label.textContent = progress.total
+      ? `${progress.completed || 0}/${progress.total} segments`
+      : progress.phase === 'complete'
+        ? 'Saving to Downloads…'
+        : progress.status === 'finalizing'
+          ? 'Finalizing…'
+          : 'Downloading stream…';
+  }
+}
+
+function syncStreamCardsFromQueue() {
+  for (const card of document.querySelectorAll('.stream-card')) {
+    const job = state.offlineQueue
+      .filter(item => item.source === 'stream' && item.url === card.dataset.streamUrl)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0];
+    if (!job) continue;
+
+    const bar = card.querySelector('.stream-progress-bar');
+    const fill = bar?.querySelector('.stream-progress-fill');
+    const label = bar?.querySelector('.stream-progress-text');
+    const downloadButton = card.querySelector('.stream-download');
+    const abortButton = card.querySelector('.stream-abort');
+    const active = job.status === 'downloading';
+    const qualityPicker = card.querySelector('.stream-quality-picker');
+    const percent = job.status === 'complete' ? 100 : Number(job.progress?.percent) || 0;
+
+    if (bar) bar.style.display = 'block';
+    if (fill) fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    if (label) label.textContent = job.error || job.progress?.detail || job.status;
+    if (downloadButton) {
+      downloadButton.disabled = active || Boolean(qualityPicker?.disabled);
+      downloadButton.style.opacity = active ? '0.5' : '1';
+    }
+    if (abortButton) {
+      abortButton.style.display = active ? 'block' : 'none';
+      abortButton.dataset.jobId = active ? job.id : '';
+    }
+  }
 }
 
 async function loadStoredStreamPreview(video) {
@@ -1792,6 +1856,7 @@ async function loadQueue() {
   mergeQueues();
   renderQueue();
   updateQueueBadge();
+  syncStreamCardsFromQueue();
   // Do not block the Stream queue on a stopped local server. Server items are
   // merged in later if that optional connection responds.
   try {
@@ -1811,6 +1876,7 @@ async function hydrateOfflineQueue() {
     const cached = await chrome.storage.session.get('grabit_offline_stream_queue_v1');
     state.offlineQueue = cached.grabit_offline_stream_queue_v1 || [];
     mergeQueues();
+    syncStreamCardsFromQueue();
     if (state.activeTab === 'queue') { renderQueue(); updateQueueBadge(); }
   } catch {}
 }
