@@ -201,6 +201,9 @@
   .yt-tab:hover { color: var(--text); background: var(--bg4); }
   .yt-tab.active { background: var(--accent); color: #fff; }
   .yt-tab-panel { margin-top: 2px; }
+  .size-mode-control { display:flex; align-items:center; justify-content:flex-end; gap:6px; margin:4px 0; color:var(--text3); font-size:10px; }
+  .size-mode-button { min-width:27px; padding:3px 7px; border:1px solid var(--border); border-radius:4px; background:var(--bg3); color:var(--text); font:inherit; font-size:11px; font-weight:700; cursor:pointer; }
+  .size-mode-button:hover { border-color:var(--accent); color:var(--accent); }
   .yt-quality-label { font-size: 10.5px; color: var(--text2); margin: 5px 0 3px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; }
   .yt-quality-list { display: flex; flex-direction: column; gap: 3px; }
   .yt-quality-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-radius: var(--radius); background: var(--bg3); border: 1px solid var(--border); color: var(--text); font: inherit; font-size: 12px; cursor: pointer; transition: all var(--transition); width: 100%; text-align: left; }
@@ -304,7 +307,7 @@
   }
   .qi-header { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
   .qi-title { flex: 1; font-weight: 600; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .qi-playlist-count { color: var(--text3); font-weight: 500; margin-left: 7px; white-space: nowrap; }
+  .qi-download-count { color: var(--text3); font-weight: 500; margin-left: 7px; white-space: nowrap; }
   .qi-status { font-size: 11px; color: var(--text3); }
   .qi-status.downloading { color: var(--blue); }
   .qi-status.complete { color: var(--green); }

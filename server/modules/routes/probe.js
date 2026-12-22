@@ -43,11 +43,21 @@ function _startEnrichment(playlistResult, tabId, scanId) {
 
   // const handle = startPlaylistEnrichment(scanId, playlistResult.playlistId, tabId, playlistResult.entries, cookieFile);
   const handle = startPlaylistEnrichment(
-  playlistResult.playlistId,
-  tabId,
-  playlistResult.entries,
-  cookieFile
-);
+    playlistResult.playlistId,
+    tabId,
+    playlistResult.entries,
+    cookieFile,
+    scanId,
+    progress => {
+      if (!progress.done) return;
+      playlistStore.patch(scanId, {
+        ...progress,
+        scanStatus: 'complete',
+        enriching: false
+      });
+      activeEnrichments.delete(scanId);
+    }
+  );
   activeEnrichments.set(scanId, handle);
 
   // Auto-cleanup after 30 minutes regardless of whether the scan completes
@@ -72,6 +82,7 @@ router.get('/quick', (req, res) => {
 // Stage 2: Deep probe + background playlist enrichment
 router.post('/deep', async (req, res) => {
   const { url, tabId } = req.body;
+  const sizeMode = ['Q', 'A', 'N'].includes(req.body.sizeMode) ? req.body.sizeMode : 'Q';
   if (!url) return res.status(400).json({ error: 'url required' });
 
   const platform = detectPlatform(url);
@@ -81,7 +92,7 @@ router.post('/deep', async (req, res) => {
     let result;
     const t0 = Date.now();
 
-    if (platform === 'youtube')        result = await probeYouTube(url);
+    if (platform === 'youtube')        result = await probeYouTube(url, sizeMode);
     else if (platform === 'instagram') result = await probeInstagram(url, req.body.currentSlide || 0);
     else                               result = await probeGeneric(url);
 
@@ -95,9 +106,14 @@ router.post('/deep', async (req, res) => {
     });
 
     if (tabId) broadcastProbeResult(tabId, result);
-    if (result.contentType === 'playlist' || result.contentType === 'mix_playlist') {
+    if ((result.contentType === 'playlist' || result.contentType === 'mix_playlist') && sizeMode === 'Q') {
       const scanId = _scanId(tabId, result.playlistId || result.title || url);
-      const existing = playlistStore.get(scanId);
+      let existing = playlistStore.get(scanId);
+
+      if (existing?.scanStatus === 'cancelled') {
+        playlistStore.remove(scanId);
+        existing = null;
+      }
 
       if (existing) {
         log.info('POST /deep', 'Returning existing playlist scan state', { scanId, tabId, playlistId: existing.playlistId, scanStatus: existing.scanStatus });
@@ -109,22 +125,24 @@ router.post('/deep', async (req, res) => {
         return res.json(safeExisting);
       }
 
+      const hasEntries = Boolean(result.entries?.length);
       const scanState = playlistStore.save(scanId, {
         ...result,
         scanId,
         tabId,
+        sizeMode,
         playlistTitle: result.title,
-        scanStatus: 'scanning',
+        scanStatus: hasEntries ? 'scanning' : 'complete',
         completed: 0,
         skipped: 0,
         total: result.itemCount,
         totalDuration: 0,
-        done: false,
+        done: !hasEntries,
         lastUpdated: Date.now(),
-        enriching: result.entries?.length > 0
+        enriching: hasEntries
       });
 
-      _startEnrichment(scanState, tabId, scanId);
+      if (hasEntries) _startEnrichment(scanState, tabId, scanId);
       const { entries: _entries, ...safe } = scanState;
       return res.json(safe);
     }

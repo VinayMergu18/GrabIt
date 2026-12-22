@@ -68,6 +68,10 @@ const streamStoreReady = chrome.storage.session.get(STREAM_STORE_KEY).then(resul
     for (const stream of savedStreams) {
       if (!stream?.url || current.has(stream.url)) continue;
       delete stream.previewUrl; delete stream.previewPending; delete stream.previewFailed;
+      if ((!Array.isArray(stream.variants) || stream.variants.length === 0) &&
+          !['HLS', 'DASH', 'YouTube'].includes(stream.type)) {
+        stream.variants = [sourceVariant(stream.url, stream.type)];
+      }
       if (!stream.recommendedVariantId && Array.isArray(stream.variants)) {
         stream.recommendedVariantId = recommendedVariantId(stream.variants, stream.preferredEntry);
       }
@@ -180,10 +184,13 @@ const opfsBlobWaiters = new Map();
 let vdownTaskChain = Promise.resolve();
 
 const TYPE_MAP = {
-  m3u8: 'HLS',  mpd: 'DASH',
+  m3u8: 'HLS',  mpd: 'DASH', f4m: 'HDS',
+  ism: 'MSS',   isml: 'MSS',
   mp4: 'MP4',   webm: 'WebM', m4v: 'MP4',
   mov: 'MOV',   mkv: 'MKV',  avi: 'AVI',
   flv: 'FLV',   ts:  'TS',   ogg: 'OGG', ogv: 'OGG',
+  mp3: 'MP3',   m4a: 'M4A',  m4b: 'M4A', aac: 'AAC',
+  wav: 'WAV',   flac: 'FLAC', opus: 'OPUS',
 };
 
 // Hosts to never record (server, local dev)
@@ -195,40 +202,21 @@ const SKIP_HOST = new Set(['127.0.0.1','localhost','::1']);
  */
 function classifyUrl(url) {
   if (typeof url !== 'string') return null;
-  let clean, hostname;
+  let pathname, hostname;
   try {
     const u = new URL(url);
-    clean    = u.pathname.toLowerCase();
+    pathname = u.pathname.toLowerCase();
     hostname = u.hostname;
   } catch { return null; }
 
   if (SKIP_HOST.has(hostname)) return null;
 
-  const urlLower = url.toLowerCase();
-  if (urlLower.endsWith('.m3u8')) return 'HLS';
-  if (urlLower.endsWith('.mpd')) return 'DASH';
-  if (urlLower.endsWith('.mp4') || urlLower.endsWith('.m4v')) return 'MP4';
-  if (urlLower.endsWith('.webm')) return 'WebM';
-  if (urlLower.endsWith('.ogg') || urlLower.endsWith('.ogv')) return 'OGG';
-  if (urlLower.endsWith('.mkv')) return 'MKV';
-  if (urlLower.endsWith('.avi')) return 'AVI';
-  if (urlLower.endsWith('.mov')) return 'MOV';
-  if (urlLower.endsWith('.flv')) return 'FLV';
-  if (urlLower.endsWith('.ts')) return 'TS';
-  // Pattern-based detection for URLs without clear extension
-  if (/\.m3u8/i.test(url)) return 'HLS';
-  if (/\.mpd/i.test(url)) return 'DASH';
-  if (/manifest\.m3u8|playlist\.m3u8/i.test(url)) return 'HLS';
-  if (/\/hls\//i.test(url) && /\.(m3u8|ts)/i.test(url)) return 'HLS';
-  if (/\/dash\//i.test(url) && /\.mpd/i.test(url)) return 'DASH';
-  // Added for other stream types with query parameters
-  if (/\.mp4/i.test(url) || /\.\m4v/i.test(url)) return 'MP4';
-  if (/\.webm/i.test(url)) return 'WebM';
-  if (/\.mkv/i.test(url)) return 'MKV';
-  if (/\.mov/i.test(url)) return 'MOV';
-  if (/\.flv/i.test(url)) return 'FLV';
-  if (/\.ts/i.test(url)) return 'TS';
-  if (/\.(ogg|ogv)/i.test(url)) return 'OGG';
+  if (/\.(?:ism|isml)\/manifest\/?$/i.test(pathname)) return 'MSS';
+  const extension = pathname.match(/\.([a-z0-9]+)$/i)?.[1];
+  if (extension && TYPE_MAP[extension]) return TYPE_MAP[extension];
+  if (/manifest\.m3u8|playlist\.m3u8/i.test(pathname)) return 'HLS';
+  if (/\/hls\/.*\.(?:m3u8|ts)$/i.test(pathname)) return 'HLS';
+  if (/\/dash\/.*\.mpd$/i.test(pathname)) return 'DASH';
 
   return null;
 }
@@ -256,7 +244,7 @@ function urlName(url) {
   try {
     const u    = new URL(url);
     const parts = u.pathname.split('/').filter(Boolean);
-    const seg   = parts.find(p => /\.(m3u8|mpd|mp4|webm)/i.test(p)) || parts[parts.length - 1] || '';
+    const seg   = parts.find(p => /\.(m3u8|mpd|f4m|ism|isml|mp4|webm|mp3|m4a|m4b|aac|wav|flac|opus)/i.test(p)) || parts[parts.length - 1] || '';
     const name  = seg.replace(/\.[a-z0-9]+$/i, '').replace(/[-_]/g, ' ').trim();
     return name || u.hostname;
   } catch { return 'Stream'; }
@@ -316,6 +304,19 @@ function getStreamByUrl(tabId, url) {
   return findEquivalentStream(map, url);
 }
 
+function sourceVariant(url, type) {
+  const container = type === 'WebM' ? 'webm' : type.toLowerCase();
+  return {
+    id: 'source',
+    protocol: 'http',
+    url,
+    width: 0,
+    height: 0,
+    bitrate: 0,
+    container
+  };
+}
+
 function addStream(tabId, url, pageTitle, headers = []) {
   if (!tabId || tabId < 0) return;
   const type = classifyUrl(url);
@@ -340,7 +341,7 @@ function addStream(tabId, url, pageTitle, headers = []) {
       name:    pageTitle || urlName(url),
       quality: guessQuality(url),
       headers: normalizeHeaders(headers),
-      variants: null,
+      variants: ['HLS', 'DASH'].includes(type) ? null : [sourceVariant(url, type)],
       parsing: false,
       ts:      Date.now(),
     };
@@ -357,6 +358,10 @@ function addStream(tabId, url, pageTitle, headers = []) {
   if ((!streamToUpdate.headers || streamToUpdate.headers.length === 0)) {
     const normalized = normalizeHeaders(headers);
     if (normalized.length) streamToUpdate.headers = normalized;
+  }
+  if ((!Array.isArray(streamToUpdate.variants) || streamToUpdate.variants.length === 0) &&
+      !['HLS', 'DASH', 'YouTube'].includes(type)) {
+    streamToUpdate.variants = [sourceVariant(url, type)];
   }
 
   // Enrich manifest for HLS/DASH streams if we don't have variant info yet
@@ -446,19 +451,22 @@ function mergeInferiorStreamDuplicates(map, preferred) {
 function addDetectorMedia(tabId, rawMedia, pageTitle, pageUrl) {
   const media = vdownDeserialize(rawMedia);
   const isYouTube = media?.type === 'youtube_format';
-  if (!media || (!isYouTube && !['m3u8_playlist', 'mpd_playlist'].includes(media.type))) return false;
+  if (!media || (!isYouTube && !['m3u8_playlist', 'mpd_playlist', 'http_playlist'].includes(media.type))) return false;
+  const rawPlaylist = optionValue(media.playlist) || [];
+  const playlist = Array.isArray(rawPlaylist) ? rawPlaylist :
+    (Array.isArray(rawPlaylist.playlists) ? rawPlaylist.playlists : []);
+  const firstVideoUrl = optionValue(optionValue(playlist[0]?.av)?.video);
   const url = isYouTube
     ? pageUrl || optionValue(media.initiator)
-    : optionValue(media.master_url);
+    : media.type === 'http_playlist'
+      ? firstVideoUrl
+      : optionValue(media.master_url);
   if (!url) return false;
   if (!tabStreams.has(tabId)) tabStreams.set(tabId, new Map());
   const map = tabStreams.get(tabId);
-  const rawPlaylist = optionValue(media.playlist) || [];
   // VDown detectors normally send the normalized rendition array. Accept the
   // parser's master-playlist object too, so a detector update can never make
   // GrabIt fall back to a single unlabelled "Source" entry.
-  const playlist = Array.isArray(rawPlaylist) ? rawPlaylist :
-    (Array.isArray(rawPlaylist.playlists) ? rawPlaylist.playlists : []);
   const variants = playlist.map((entry, index) => {
     const quality = optionValue(entry.quality) || {};
     const size = optionValue(quality.size) || {};
@@ -498,7 +506,8 @@ function addDetectorMedia(tabId, rawMedia, pageTitle, pageUrl) {
       // Fallback to original string
     }
     return {
-      id: `${media.type}-${index}`, protocol: isYouTube ? 'youtube' : media.type === 'mpd_playlist' ? 'dash' : 'hls',
+      id: media.type === 'http_playlist' ? 'source' : `${media.type}-${index}`,
+      protocol: isYouTube ? 'youtube' : media.type === 'mpd_playlist' ? 'dash' : media.type === 'm3u8_playlist' ? 'hls' : 'http',
       workerEntry: isYouTube ? index : (Number.isFinite(entry.index) ? entry.index : index),
       url: resolvedVideoUrl || resolvedAudioUrl,
       audioUrl: resolvedAudioUrl,
@@ -510,20 +519,26 @@ function addDetectorMedia(tabId, rawMedia, pageTitle, pageUrl) {
       codecs: '', container: optionValue(entry.demuxer) || 'mp4'
     };
   }).filter(Boolean).sort((a, b) => b.height - a.height || b.bitrate - a.bitrate);
+  if (!variants.length && media.type === 'http_playlist') {
+    variants.push(sourceVariant(url, classifyUrl(url) || 'MP4'));
+  }
+  const streamType = isYouTube ? 'YouTube' :
+    media.type === 'mpd_playlist' ? 'DASH' :
+      media.type === 'm3u8_playlist' ? 'HLS' :
+        classifyUrl(url) || 'MP4';
   // VDown's deduplication rule: once a master playlist is known, discard the
   // child rendition entries discovered from the network. They are not separate
   // videos and were the source of GrabIt's duplicate cards.
   const childUrls = variants.flatMap(variant => [variant.url, variant.audioUrl]).filter(Boolean);
   for (const [key, candidate] of map) {
     const candidateVariants = candidate.variants || [];
-    const isSamePlaylist = candidate.type === (isYouTube ? 'YouTube' : media.type === 'mpd_playlist' ? 'DASH' : 'HLS') &&
+    const isSamePlaylist = candidate.type === streamType &&
       candidateVariants.some(variant => childUrls.some(childUrl => urlsEquivalent(childUrl, variant.url)));
     if (!urlsEquivalent(key, url) && (childUrls.some(childUrl => urlsEquivalent(childUrl, candidate.url)) || isSamePlaylist)) map.delete(key);
   }
   const existing = map.get(url);
   const rawPreferredEntry = optionValue(media.prefered_entry);
   const preferredEntry = Number(rawPreferredEntry);
-  const streamType = isYouTube ? 'YouTube' : media.type === 'mpd_playlist' ? 'DASH' : 'HLS';
   map.set(url, {
     url, type: streamType, name: optionValue(media.title) || pageTitle || urlName(url),
     duration: optionValue(media.duration) || 'unknown',
@@ -717,6 +732,11 @@ function isYouTubePlaybackChunk(url) {
 const STREAM_URL_PATTERNS = [
   '*://*/*.m3u8', '*://*/*.m3u8?*',
   '*://*/*.mpd',  '*://*/*.mpd?*',
+  '*://*/*.f4m*',
+  '*://*/*.ism/Manifest*', '*://*/*.isml/Manifest*',
+  '*://*/*.ism/manifest*', '*://*/*.isml/manifest*',
+  '*://*/*.mp3*', '*://*/*.m4a*', '*://*/*.m4b*',
+  '*://*/*.aac*', '*://*/*.wav*', '*://*/*.flac*', '*://*/*.opus*',
   '*://*/*.mp4',  '*://*/*.mp4?*',
   '*://*/*.webm', '*://*/*.webm?*',
   '*://*/*.mkv',  '*://*/*.mkv?*',
@@ -788,6 +808,14 @@ chrome.webRequest.onHeadersReceived.addListener((details) => {
   let type = null;
   if (/mpegurl|vnd\.apple\.mpegurl/.test(contentType)) type = 'HLS';
   else if (/dash\+xml/.test(contentType)) type = 'DASH';
+  else if (/f4m\+xml/.test(contentType)) type = 'HDS';
+  else if (/vnd\.ms-sstr\+xml/.test(contentType)) type = 'MSS';
+  else if (/audio\/mpeg/.test(contentType)) type = 'MP3';
+  else if (/audio\/aac/.test(contentType)) type = 'AAC';
+  else if (/audio\/(mp4|x-m4a)/.test(contentType)) type = 'M4A';
+  else if (/audio\/(wav|x-wav)/.test(contentType)) type = 'WAV';
+  else if (/audio\/flac/.test(contentType)) type = 'FLAC';
+  else if (/audio\/ogg/.test(contentType)) type = 'OGG';
   else if (/^video\//.test(contentType)) type = 'MP4';
   if (!type || classifyUrl(details.url)) return;
   if (!tabStreams.has(details.tabId)) tabStreams.set(details.tabId, new Map());
@@ -810,7 +838,9 @@ chrome.webRequest.onHeadersReceived.addListener((details) => {
     } else {
       // No equivalent stream found, create a new one
       stream = { url: details.url, type, name: urlName(details.url), quality: null,
-        headers: normalizeHeaders(requestHeaders.get(details.requestId)), variants: null, parsing: false, ts: Date.now() };
+        headers: normalizeHeaders(requestHeaders.get(details.requestId)),
+        variants: ['HLS', 'DASH'].includes(type) ? null : [sourceVariant(details.url, type)],
+        parsing: false, ts: Date.now() };
       // Add to map using the original URL as key
       map.set(details.url, stream);
       isNew = true;
@@ -871,7 +901,7 @@ chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId }) => {
 // Runs in the page context to find <video src>, <source src>, and data attributes
 // that point to media — catches streams loaded before webRequest was active.
 function domScannerScript() {
-  const STREAM_RE = /\.(m3u8|mpd|mp4|webm|mkv|m4v|mov|flv|avi|ogg)(\?|#|$)/i;
+  const STREAM_RE = /\.(m3u8|mpd|f4m|mp4|webm|mkv|m4v|mov|flv|avi|ogg|mp3|m4a|m4b|aac|wav|flac|opus)(\?|#|$)|\.(ism|isml)\/manifest\/?(\?|#|$)/i;
   const seen = new Set();
   const found = [];
 
@@ -892,7 +922,7 @@ function domScannerScript() {
   // Scan inline JSON / script tags for m3u8/mpd URLs (e.g. Next.js __NEXT_DATA__)
   document.querySelectorAll('script[type="application/json"], script#__NEXT_DATA__').forEach(el => {
     const text = el.textContent || '';
-    const rx = /https?:\/\/[^\s"'<>]+\.(m3u8|mpd)(\?[^\s"'<>]*)?/gi;
+    const rx = /https?:\/\/[^\s"'<>]+?\.(?:m3u8|mpd|f4m|mp4|webm|mkv|m4v|mov|flv|avi|ogg|mp3|m4a|m4b|aac|wav|flac|opus)(?:[?#][^\s"'<>]*)?|https?:\/\/[^\s"'<>]+?\.(?:ism|isml)\/manifest(?:[?#][^\s"'<>]*)?/gi;
     let m;
     while ((m = rx.exec(text)) !== null) check(m[0]);
   });
@@ -1414,6 +1444,7 @@ async function prepareStreamPreview(tabId, streamUrl, force = false) {
   const stream = getStreamByUrl(tabId, streamUrl);
   if (force && stream) { stream.previewFile = null; stream.previewFailed = false; }
   if (!stream || stream.previewFile || stream.previewUrl || stream.previewPending) return stream?.previewFile || stream?.previewUrl || null;
+  if (['HDS', 'MSS', 'MP3', 'M4A', 'AAC', 'WAV', 'FLAC', 'OPUS'].includes(stream.type)) return null;
   const variants = stream.variants || [];
   const variant = variants.find(item => item.height === 480) || variants.find(item => item.height === 260) || variants[variants.length - 1];
   if ((stream.type === 'HLS' || stream.type === 'DASH') && !variant?.url) return null;
@@ -2010,6 +2041,30 @@ function startOfflineStreamDownload(tabId, streamUrl, variantId) {
   return jobId;
 }
 
+async function enqueueServerStreamDownload(stream) {
+  let response;
+  try {
+    response = await fetch('http://127.0.0.1:7272/download/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: stream.url,
+        action: 'download_stream',
+        platform: 'generic',
+        title: stream.name || stream.url,
+        options: { streamType: stream.type, name: stream.name }
+      })
+    });
+  } catch (error) {
+    throw new Error(`Start the local GrabIt download server to download this stream: ${error.message}`);
+  }
+  const result = await response.json();
+  if (!response.ok || !result.id) {
+    throw new Error(result.error || `Local download server returned HTTP ${response.status}`);
+  }
+  return result.id;
+}
+
 
 // ── Message router ────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -2101,8 +2156,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         await streamStoreReady;
         const tabId = tabs[0]?.id;
-        if (!getStreamByUrl(tabId, msg.streamUrl)) {
+        const stream = getStreamByUrl(tabId, msg.streamUrl);
+        if (!stream) {
           throw new Error('The selected stream is no longer available. Refresh the page and try again.');
+        }
+        if (stream.type === 'HDS' || stream.type === 'MSS') {
+          const serverQueueId = await enqueueServerStreamDownload(stream);
+          sendResponse({ ok: true, serverQueueId });
+          return;
         }
         const jobId = startOfflineStreamDownload(tabId, msg.streamUrl, msg.variantId);
         sendResponse({ ok: true, jobId });

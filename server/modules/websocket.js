@@ -8,7 +8,7 @@
  *   download_complete   → { id, file, ... }
  *   download_error      → { id, error }
  *   probe_result        → { tabId, result }
- *   playlist_progress   → { playlistId, tabId, completed, total, videoTotals, audioTotals, totalDuration, done }
+ *   playlist_progress   → { scanId, playlistId, tabId, completed, total, videoTotals, audioTotals, totalDuration, done }
  *   slide_update        → { tabId, slideIndex }
  */
 
@@ -123,12 +123,18 @@ function broadcastPlaylistProgress(playlistId, tabId, data) {
   // Also save to scan cache
   try {
     const progress = {
+      scanId: data.scanId,
       playlistId,
       tabId,
-      scannedCount: data.completed,
+      scannedCount: (data.completed || 0) + (data.skipped || 0),
       totalVideos: data.total,
       videoTotals: data.videoTotals,
       audioTotals: data.audioTotals,
+      videoSizeIsEstimate: data.videoSizeIsEstimate,
+      subtitleSizeIsEstimate: data.subtitleSizeIsEstimate,
+      audioSizeIsEstimate: data.audioSizeIsEstimate,
+      partial: data.partial,
+      skipped: data.skipped || 0,
       totalDuration: data.totalDuration || 0,
       completed: data.done,
       lastUpdated: Date.now()

@@ -220,6 +220,138 @@ function estimateBytes(f, duration) {
   return estimateFormatSize(f, duration).bytes;
 }
 
+const VIDEO_AVERAGE_KBPS = {
+  144: 150,
+  240: 350,
+  360: 650,
+  480: 1200,
+  720: 2300,
+  1080: 5000,
+  1440: 9000,
+  2160: 18000
+};
+
+const AUDIO_AVERAGE_KBPS = {
+  mp3: 192,
+  m4a: 128,
+  aac: 160,
+  opus: 160,
+  flac: 900,
+  wav: 1411,
+  ogg: 160
+};
+
+function averageSizeBytes(duration, bitrateKbps) {
+  const seconds = Number(duration);
+  const bitrate = Number(bitrateKbps);
+  return Number.isFinite(seconds) && seconds > 0 && Number.isFinite(bitrate) && bitrate > 0
+    ? Math.round(seconds * bitrate * 125)
+    : null;
+}
+
+function applyYouTubeSizeMode(result, sizeMode) {
+  if (sizeMode === 'Q') return { ...result, sizeMode };
+
+  if (sizeMode === 'N') {
+    const hideSizes = formats => formats?.map(format => ({
+      ...format,
+      size: null,
+      sizeIsEstimate: true
+    }));
+    return {
+      ...result,
+      sizeMode,
+      estimatedSize: null,
+      videoFormats: hideSizes(result.videoFormats),
+      videoSubFormats: hideSizes(result.videoSubFormats),
+      audioFormats: hideSizes(result.audioFormats),
+      videoTotals: result.videoTotals
+        ? Object.fromEntries(Object.keys(result.videoTotals).map(height => [height, null]))
+        : result.videoTotals,
+      subtitleTotals: result.subtitleTotals
+        ? Object.fromEntries(Object.keys(result.subtitleTotals).map(height => [height, null]))
+        : result.subtitleTotals,
+      videoSubTotals: result.videoSubTotals
+        ? Object.fromEntries(Object.keys(result.videoSubTotals).map(height => [height, null]))
+        : result.videoSubTotals,
+      audioTotals: result.audioTotals
+        ? Object.fromEntries(Object.keys(result.audioTotals).map(format => [format, null]))
+        : result.audioTotals
+    };
+  }
+
+  if (result.contentType === 'playlist' || result.contentType === 'mix_playlist') {
+    const duration = Number(result.duration);
+    const videoTotals = Object.fromEntries(
+      Object.entries(VIDEO_AVERAGE_KBPS).map(([height, bitrate]) => [
+        height,
+        averageSizeBytes(duration, bitrate)
+      ])
+    );
+    const subtitleTotals = Object.fromEntries(
+      Object.keys(VIDEO_AVERAGE_KBPS).map(height => [
+        height,
+        duration > 0 ? Math.round((duration / 60) * 400) : null
+      ])
+    );
+    return {
+      ...result,
+      sizeMode,
+      enriching: false,
+      videoTotals,
+      subtitleTotals,
+      videoSubTotals: Object.fromEntries(
+        Object.keys(VIDEO_AVERAGE_KBPS).map(height => [
+          height,
+          videoTotals[height] == null || subtitleTotals[height] == null
+            ? null
+            : videoTotals[height] + subtitleTotals[height]
+        ])
+      ),
+      audioTotals: Object.fromEntries(
+        Object.entries(AUDIO_AVERAGE_KBPS).map(([format, bitrate]) => [
+          format,
+          averageSizeBytes(duration, bitrate)
+        ])
+      ),
+      sizeIsEstimate: true
+    };
+  }
+
+  const duration = Number(result.duration);
+  const videoFormats = result.videoFormats?.map(format => ({
+    ...format,
+    size: averageSizeBytes(
+      duration,
+      VIDEO_AVERAGE_KBPS[format.height] || VIDEO_AVERAGE_KBPS[1080]
+    ),
+    sizeIsEstimate: true
+  }));
+  const subtitleOverhead = duration > 0 ? Math.round((duration / 60) * 400) : 0;
+  const videoSubFormats = videoFormats?.map(format => ({
+    ...format,
+    size: format.size == null ? null : format.size + subtitleOverhead,
+    sizeIsEstimate: true
+  }));
+  const audioFormats = result.audioFormats?.map(format => ({
+    ...format,
+    size: averageSizeBytes(
+      duration,
+      AUDIO_AVERAGE_KBPS[format.fmt] || format.bitrate || 160
+    ),
+    sizeIsEstimate: true
+  }));
+
+  return {
+    ...result,
+    sizeMode,
+    videoFormats,
+    videoSubFormats,
+    audioFormats,
+    estimatedSize: videoFormats?.find(format => format.available)?.size || null
+  };
+}
+
 // ── Video format builder ──────────────────────────────────────────────────────
 
 /**
@@ -511,10 +643,12 @@ function buildYouTubeResult(url, meta, type) {
 
 // ── YouTube probing ───────────────────────────────────────────────────────────
 
-async function probeYouTube(url) {
+async function probeYouTube(url, sizeMode = 'Q') {
   const type = detectYouTubeType(url);
-  if (type === 'playlist' || type === 'mix_playlist') return probeYouTubePlaylist(url, type);
-  return probeYouTubeSingle(url, type);
+  if (type === 'playlist' || type === 'mix_playlist') {
+    return probeYouTubePlaylist(url, type, sizeMode);
+  }
+  return probeYouTubeSingle(url, type, sizeMode);
 }
 
 /**
@@ -585,7 +719,7 @@ function parseYtDlpJson(fn, raw) {
   return null;
 }
 
-async function probeYouTubeSingle(url, type) {
+async function probeYouTubeSingle(url, type, sizeMode = 'Q') {
   const FN      = 'probeYouTubeSingle';
   const videoId = videoIdFromUrl(url);
 
@@ -635,7 +769,7 @@ async function probeYouTubeSingle(url, type) {
     const cached = videoCache.get(videoId);
     if (cached) {
       log.ok(FN, 'Cache hit — skipping yt-dlp', { videoId, title: cached.title?.slice(0, 80) });
-      return buildYouTubeResult(url, cached, type);
+      return applyYouTubeSizeMode(buildYouTubeResult(url, cached, type), sizeMode);
     }
   }
 
@@ -684,7 +818,7 @@ async function probeYouTubeSingle(url, type) {
       if (result.salvaged) log.warn(FN, 'Using salvaged stdout (yt-dlp exited non-zero)');
       if (videoId) videoCache.set(videoId, meta);
       log.ok(FN, `Probe succeeded via strategy: ${name}`, { videoId, title: meta.title?.slice(0, 80) });
-      return buildYouTubeResult(url, meta, type);
+      return applyYouTubeSizeMode(buildYouTubeResult(url, meta, type), sizeMode);
     }
 
     log.warn(FN, `Strategy ${name} produced no parseable JSON — trying next`);
@@ -807,7 +941,7 @@ async function probeYouTubeSingle(url, type) {
 
 
 
-async function probeYouTubePlaylist(url, type = 'playlist') {
+async function probeYouTubePlaylist(url, type = 'playlist', sizeMode = 'Q') {
 
   const FN = 'probeYouTubePlaylist';
 
@@ -866,7 +1000,7 @@ async function probeYouTubePlaylist(url, type = 'playlist') {
         itemCount: cached.itemCount
       });
 
-      return cached;
+      return applyYouTubeSizeMode(cached, sizeMode);
     }
   }
 
@@ -1017,11 +1151,8 @@ async function probeYouTubePlaylist(url, type = 'playlist') {
     stage: 2
   };
 
-  if (listId) {
-    playlistCache.set(listId, result);
-  }
-
-  return result;
+  if (listId) playlistCache.set(listId, result);
+  return applyYouTubeSizeMode(result, sizeMode);
 }
 
 // ── Instagram probing ─────────────────────────────────────────────────────────
@@ -1226,19 +1357,30 @@ async function probeInstagramYtDlp(url, type) {
 
 // ── Generic probing ───────────────────────────────────────────────────────────
 
-const DIRECT_MEDIA_EXT = /\.(m3u8|mpd|mp4|webm|mkv|mov|m4v|ts|mp3|m4a|aac|wav|flac|ogg)(\?|#|$)/i;
+const DIRECT_MEDIA_EXT = /\.(m3u8|mpd|f4m|mp4|webm|mkv|mov|m4v|ts|mp3|m4a|m4b|aac|wav|flac|ogg|opus)(\?|#|$)/i;
+const SMOOTH_STREAMING_URL = /\.(?:ism|isml)(?:\/manifest)?(?:[?#]|$)/i;
+
+function parseFrameRate(value) {
+  const [numerator, denominator = 1] = String(value || '').split('/').map(Number);
+  const rate = numerator / denominator;
+  return Number.isFinite(rate) && rate > 0 ? Math.round(rate) : null;
+}
 
 function classifyStreamProtocol(url, meta) {
   if (meta?.protocol) {
     if (/m3u8/i.test(meta.protocol)) return 'hls';
     if (/dash/i.test(meta.protocol)) return 'dash';
-    if (/^https?$/i.test(meta.protocol)) return 'direct';
-    return meta.protocol;
+    if (/smoothstream|mss/i.test(meta.protocol)) return 'smoothstreaming';
+    if (/hds|f4m/i.test(meta.protocol)) return 'hds';
+    if (!/^https?$/i.test(meta.protocol)) return meta.protocol;
   }
-  const clean = url.split('?')[0];
+  const clean = String(url).split(/[?#]/)[0];
   if (/\.m3u8$/i.test(clean)) return 'hls';
-  if (/\.mpd$/i.test(clean))  return 'dash';
+  if (/\.mpd$/i.test(clean)) return 'dash';
+  if (/\.f4m$/i.test(clean)) return 'hds';
+  if (SMOOTH_STREAMING_URL.test(url)) return 'smoothstreaming';
   if (DIRECT_MEDIA_EXT.test(url)) return 'direct';
+  if (/^https?$/i.test(meta?.protocol || '')) return 'direct';
   return 'page';
 }
 
@@ -1328,20 +1470,28 @@ function buildGenericResult(url, meta) {
   const videoLike= allFmts.filter(f => f.vcodec && f.vcodec !== 'none');
   const audioOnly= allFmts.filter(f => (!f.vcodec || f.vcodec === 'none') && f.acodec && f.acodec !== 'none');
   const bestAudio= audioOnly.sort((a, b) => (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0))[0];
-  const audioBytes = bestAudio ? (estimateBytes(bestAudio, dur) || 0) : 0;
+  const audioSize = bestAudio ? estimateFormatSize(bestAudio, dur) : { bytes: 0, estimated: true };
 
   const formats = videoLike
-    .map(f => ({
-      format_id: f.format_id,
-      label:  f.height ? `${f.height}p` : (f.format_note || f.resolution || f.ext.toUpperCase()),
-      height: f.height || null,
-      ext:    f.ext,
-      codec:  codecLabel(f.vcodec),
-      fps:    f.fps ? Math.round(f.fps) : null,
-      badges: formatBadges(f),
-      protocol: classifyStreamProtocol(url, f),
-      size: (estimateBytes(f, dur) + (f.acodec && f.acodec !== 'none' ? 0 : audioBytes)) || null
-    }))
+    .map(f => {
+      const videoSize = estimateFormatSize(f, dur);
+      const includesAudio = f.acodec && f.acodec !== 'none';
+      const size = videoSize.bytes + (includesAudio ? 0 : audioSize.bytes);
+      return {
+        format_id: f.format_id,
+        label:  f.height ? `${f.height}p` : (f.format_note || f.resolution || f.ext.toUpperCase()),
+        height: f.height || null,
+        ext:    f.ext,
+        codec:  codecLabel(f.vcodec),
+        fps:    f.fps ? Math.round(f.fps) : null,
+        bitrate: Number(f.tbr || f.vbr) || null,
+        badges: formatBadges(f),
+        protocol: classifyStreamProtocol(url, f),
+        audioBitrate: includesAudio ? 0 : Number(bestAudio?.abr || bestAudio?.tbr) || null,
+        size: size || null,
+        sizeIsEstimate: videoSize.estimated || (!includesAudio && audioSize.estimated)
+      };
+    })
     .sort((a, b) => (b.height || 0) - (a.height || 0))
     .filter((f, i, arr) => arr.findIndex(o => o.label === f.label) === i)
     .slice(0, 8);
@@ -1380,7 +1530,7 @@ async function probeDirectStream(url) {
     uploader: null, duration: dur, thumbnail: null, url, protocol,
     formats: vStream ? [{ format_id: 'direct', label: vStream.height ? `${vStream.height}p` : 'Video',
       height: vStream.height || null, ext: protocol === 'hls' ? 'mp4' : (vStream.codec_name || 'mp4'),
-      codec: codecLabel(vStream.codec_name || ''), fps: vStream.r_frame_rate ? Math.round(eval(vStream.r_frame_rate)) : null,
+      codec: codecLabel(vStream.codec_name || ''), fps: parseFrameRate(vStream.r_frame_rate),
       protocol, size: totalBytes || null }] : [],
     audioFormats: buildAudioFormats({ duration: dur, formats: aStream ? [{ acodec: aStream.codec_name, abr: audioBps / 1000, asr: aStream.sample_rate, ext: aStream.codec_name, filesize: audioBytes }] : [] }),
     estimatedSize: totalBytes,
@@ -1399,5 +1549,7 @@ module.exports = {
   probeGeneric,
   getInstagramActions,
   getYouTubeActions,
-  buildFullFormatsFromMeta  // re-exported for playlist-worker.js
+  buildFullFormatsFromMeta, // re-exported for playlist-worker.js
+  applyYouTubeSizeMode,
+  classifyStreamProtocol
 };

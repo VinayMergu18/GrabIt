@@ -2,7 +2,12 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { buildFullFormatsFromMeta, detectYouTubeType } = require('../modules/detector');
+const {
+  applyYouTubeSizeMode,
+  buildFullFormatsFromMeta,
+  classifyStreamProtocol,
+  detectYouTubeType
+} = require('../modules/detector');
 
 test('a YouTube watch URL with a playlist parameter remains a single video', () => {
   assert.equal(
@@ -48,4 +53,66 @@ test('bitrate-derived YouTube sizes are marked as estimates', () => {
 
   assert.equal(videoFormats[0].size, 4_710_000);
   assert.equal(videoFormats[0].sizeIsEstimate, true);
+});
+
+test('average mode estimates playlist video and audio totals from duration', () => {
+  const result = applyYouTubeSizeMode({
+    contentType: 'playlist',
+    duration: 600,
+    videoTotals: { 720: null },
+    subtitleTotals: { 720: null },
+    audioTotals: { mp3: null },
+    entries: [{ id: 'one' }],
+    enriching: true
+  }, 'A');
+
+  assert.equal(result.videoTotals[720], 172_500_000);
+  assert.equal(result.audioTotals.mp3, 14_400_000);
+  assert.equal(result.videoSubTotals[720], 172_504_000);
+  assert.equal(result.enriching, false);
+  assert.equal(result.entries.length, 1);
+});
+
+test('average mode estimates single-video and audio format sizes', () => {
+  const result = applyYouTubeSizeMode({
+    contentType: 'video',
+    duration: 60,
+    videoFormats: [{ height: 720, size: 1, available: true }],
+    audioFormats: [{ fmt: 'mp3', size: 1 }]
+  }, 'A');
+
+  assert.equal(result.videoFormats[0].size, 17_250_000);
+  assert.equal(result.videoSubFormats[0].size, 17_250_400);
+  assert.equal(result.audioFormats[0].size, 1_440_000);
+  assert.equal(result.estimatedSize, 17_250_000);
+});
+
+test('no-size mode clears all displayed single-video sizes', () => {
+  const result = applyYouTubeSizeMode({
+    contentType: 'video',
+    estimatedSize: 10,
+    videoFormats: [{ size: 10, available: true }],
+    videoSubFormats: [{ size: 12, available: true }],
+    audioFormats: [{ fmt: 'mp3', size: 5 }],
+    videoTotals: { 720: 10 },
+    subtitleTotals: { 720: 2 },
+    videoSubTotals: { 720: 12 },
+    audioTotals: { mp3: 7 }
+  }, 'N');
+
+  assert.equal(result.estimatedSize, null);
+  assert.equal(result.videoFormats[0].size, null);
+  assert.equal(result.videoSubFormats[0].size, null);
+  assert.equal(result.audioFormats[0].size, null);
+  assert.equal(result.videoTotals[720], null);
+  assert.equal(result.subtitleTotals[720], null);
+  assert.equal(result.videoSubTotals[720], null);
+  assert.equal(result.audioTotals.mp3, null);
+});
+
+test('stream protocols classify HDS and Smooth Streaming manifest URLs', () => {
+  assert.equal(classifyStreamProtocol('https://cdn.example/video.f4m?token=abc'), 'hds');
+  assert.equal(classifyStreamProtocol('https://cdn.example/video.f4m?token=abc', { protocol: 'https' }), 'hds');
+  assert.equal(classifyStreamProtocol('https://cdn.example/channel.ism/Manifest'), 'smoothstreaming');
+  assert.equal(classifyStreamProtocol('https://cdn.example/channel.isml/manifest?token=abc'), 'smoothstreaming');
 });

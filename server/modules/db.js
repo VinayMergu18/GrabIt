@@ -50,6 +50,7 @@ const DEFAULT_SETTINGS = {
     customArgs: ''
   },
   app: {
+    sizeMode: 'Q',
     urlInputMode: false,
     showVerificationBadge: true,
     theme: 'dark',

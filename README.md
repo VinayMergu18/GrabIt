@@ -19,6 +19,7 @@ A lightweight, open‑source browser extension that detects and downloads video,
 ## Features
 
 - **Universal detection** – Works on YouTube, Instagram, Vimeo, Dailymotion, and many other sites via site‑specific injectors.
+- **Stream detection** – Detects HLS, DASH, HDS, Smooth Streaming, common video files, and audio files; HDS and Smooth Streaming downloads use the local yt-dlp server queue.
 - **Unified UI** – Popup, sidebar, and detached history views built with custom elements and shadow DOM.
 - **Smart naming** – Powerful DSL (`smartnaming.js`) to generate file names from metadata (title, resolution, date, etc.).
 - **Cookie handling** – Import/export Netscape‑format cookies for sites that require authentication.

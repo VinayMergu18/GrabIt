@@ -31,6 +31,8 @@ const state = {
   igSelectedSlide: null // override for "Download Selected Slide"
 };
 let ytProbeRequestId = 0;
+let genericProbeRequestId = 0;
+let sizeModeUpdating = false;
 
 // A Blob URL belongs to the popup document. Keep VDown's worker output in
 // OPFS and create these URLs here, rather than trying to play a worker-scoped
@@ -87,6 +89,71 @@ function fmtSize(bytes) {
   if (bytes < 1048576) return (bytes / 1024).toFixed(1) + 'KB';
   if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + 'MB';
   return (bytes / 1073741824).toFixed(2) + 'GB';
+}
+
+const SIZE_MODE_ORDER = ['Q', 'A', 'N'];
+const SIZE_MODE_NAMES = {
+  Q: 'Query sizes',
+  A: 'Average estimates',
+  N: 'No pre-download sizes'
+};
+
+function getSizeMode() {
+  const mode = state.settings?.app?.sizeMode;
+  return SIZE_MODE_ORDER.includes(mode) ? mode : 'Q';
+}
+
+function renderSizeModeControl() {
+  const mode = getSizeMode();
+  const nextMode = SIZE_MODE_ORDER[(SIZE_MODE_ORDER.indexOf(mode) + 1) % SIZE_MODE_ORDER.length];
+  return `<div class="size-mode-control">
+    <span>Size mode</span>
+    <button type="button" class="size-mode-button" id="size-mode-toggle"
+      aria-label="${SIZE_MODE_NAMES[mode]}. Click to switch to ${SIZE_MODE_NAMES[nextMode]}."
+      title="${SIZE_MODE_NAMES[mode]} — click for ${SIZE_MODE_NAMES[nextMode]}">${mode}</button>
+  </div>`;
+}
+
+function sizeText(bytes, estimated = false, partial = false) {
+  if (getSizeMode() === 'N' || !Number.isFinite(Number(bytes)) || Number(bytes) <= 0) return '—';
+  return `${estimated || partial || getSizeMode() === 'A' ? '~' : ''}${fmtSize(Number(bytes)) || '—'}`;
+}
+
+async function cycleSizeMode() {
+  if (sizeModeUpdating) return;
+  sizeModeUpdating = true;
+  try {
+    const previousMode = getSizeMode();
+    const nextMode = SIZE_MODE_ORDER[(SIZE_MODE_ORDER.indexOf(previousMode) + 1) % SIZE_MODE_ORDER.length];
+    const scanId = state.ytProbe?.scanId;
+
+    try {
+      state.settings = await api('PATCH', '/settings/app', { sizeMode: nextMode });
+    } catch (error) {
+      toast(`Could not save size mode: ${error.message}`, 'error');
+      return;
+    }
+
+    if (previousMode === 'Q' && nextMode !== 'Q' && scanId && state.ytProbe?.enriching) {
+      try {
+        await api('POST', `/probe/cancel/${encodeURIComponent(scanId)}`);
+      } catch (error) {
+        toast(`Could not stop playlist size scan: ${error.message}`, 'error');
+      }
+    }
+
+    if (state.activeTab === 'youtube' && state.currentUrl) {
+      probeYT(state.currentUrl);
+    } else if (state.activeTab === 'generic' && state.currentUrl) {
+      probeGeneric(state.currentUrl);
+    }
+  } finally {
+    sizeModeUpdating = false;
+  }
+}
+
+function wireSizeModeControl() {
+  document.getElementById('size-mode-toggle')?.addEventListener('click', cycleSizeMode);
 }
 
 function fmtDuration(secs) {
@@ -408,12 +475,14 @@ function handleWSMessage(msg) {
   }
   if (msg.type === 'download_progress') {
     updateQueueItemProgress(msg.id, msg.progress);
-    if (msg.playlistTotal != null) {
+    if (msg.playlistDownloaded != null) {
       const queueItem = state.queue.find(item => item.id === msg.id);
       if (queueItem) {
         queueItem.options = queueItem.options || {};
         queueItem.options.playlistDownloaded = Number(msg.playlistDownloaded) || 0;
-        queueItem.options.playlistTotal = Number(msg.playlistTotal);
+        if (msg.playlistTotal != null && Number(msg.playlistTotal) > 0) {
+          queueItem.options.playlistTotal = Number(msg.playlistTotal);
+        }
       }
       updateQueuePlaylistCount(msg.id, msg.playlistDownloaded, msg.playlistTotal);
     }
@@ -429,20 +498,30 @@ function handleWSMessage(msg) {
     // Slide DOM tracking removed — slide selection is user-driven via the slide grid
   }
   if (msg.type === 'playlist_progress') {
-    // Only update UI and save progress if this message is for the current tab
-    if (msg.tabId === state.currentTabId) {
+    if (
+      msg.tabId === state.currentTabId &&
+      getSizeMode() === 'Q' &&
+      state.ytProbe?.playlistId === msg.playlistId &&
+      state.ytProbe?.scanId === msg.scanId
+    ) {
       updatePlaylistProgress(msg);
-      // Save progress to storage
-savePlaylistProgress(state.currentTabId, msg.playlistId, {
-  completed: msg.completed,
-  total: msg.total,
-  videoTotals: msg.videoTotals || {},
-  subtitleTotals: msg.subtitleTotals || {},
-  audioTotals: msg.audioTotals || {},
-  totalDuration: msg.totalDuration || 0,
-  subtitleInfo: msg.subtitleInfo || null,
-  done: msg.done ?? false
-});
+      savePlaylistProgress(state.currentTabId, msg.playlistId, {
+        scanId: msg.scanId,
+        completed: msg.completed,
+        total: msg.total,
+        skipped: msg.skipped || 0,
+        partial: Boolean(msg.partial),
+        missingSizeCount: msg.missingSizeCount || 0,
+        videoTotals: msg.videoTotals || {},
+        subtitleTotals: msg.subtitleTotals || {},
+        audioTotals: msg.audioTotals || {},
+        videoSizeIsEstimate: msg.videoSizeIsEstimate || {},
+        subtitleSizeIsEstimate: msg.subtitleSizeIsEstimate || {},
+        audioSizeIsEstimate: msg.audioSizeIsEstimate || {},
+        totalDuration: msg.totalDuration || 0,
+        subtitleInfo: msg.subtitleInfo || null,
+        done: msg.done ?? false
+      });
     }
   }
   if (msg.type === 'streams_updated') {
@@ -527,22 +606,43 @@ async function detectCurrentTab() {
 // ── YouTube probing ───────────────────────────────────────────────────────────
 async function probeYT(url) {
   const requestId = ++ytProbeRequestId;
+  state.currentUrl = url;
   state.ytProbe = null;
+  const sizeMode = getSizeMode();
 
   // Show loading skeleton
   document.getElementById('yt-loading').style.display = 'block';
   document.getElementById('yt-content').innerHTML = '';
 
   // Stage 1: instant
+  let quick;
   try {
-    const quick = await api('GET', `/probe/quick?url=${encodeURIComponent(url)}`);
+    quick = await api('GET', `/probe/quick?url=${encodeURIComponent(url)}`);
     if (requestId !== ytProbeRequestId) return;
     renderYTQuick(quick, url);
-  } catch {}
+  } catch (error) {
+    if (sizeMode === 'N') {
+      document.getElementById('yt-loading').style.display = 'none';
+      document.getElementById('yt-content').innerHTML =
+        `<div class="empty"><p style="color:var(--red)">Could not identify media: ${escHtml(error.message)}</p></div>`;
+      return;
+    }
+  }
+
+  if (sizeMode === 'N') {
+    state.ytProbe = buildNoSizeYouTubeProbe(quick, url);
+    document.getElementById('yt-loading').style.display = 'none';
+    renderYTFull(state.ytProbe, url);
+    return;
+  }
 
   // Stage 2: deep probe
   try {
-    const deep = await api('POST', '/probe/deep', { url, tabId: state.currentTabId });
+    const deep = await api('POST', '/probe/deep', {
+      url,
+      tabId: state.currentTabId,
+      sizeMode
+    });
     if (requestId !== ytProbeRequestId) return;
     state.ytProbe = deep;
     document.getElementById('yt-loading').style.display = 'none';
@@ -551,16 +651,23 @@ async function probeYT(url) {
     // If it's a playlist, attempt to load saved progress and update UI
     if (deep.contentType === 'playlist' || deep.contentType === 'mix_playlist') {
       const saved = await loadPlaylistProgress(state.currentTabId, deep.playlistId || deep.title);
-      if (saved) {
+      if (saved && saved.scanId === deep.scanId) {
         // Create a message-like object for updatePlaylistProgress
         const msg = {
           playlistId: deep.playlistId || deep.title,
           tabId: state.currentTabId,
+          scanId: saved.scanId,
           completed: saved.completed,
           total: saved.total,
+          skipped: saved.skipped || 0,
+          partial: Boolean(saved.partial),
+          missingSizeCount: saved.missingSizeCount || 0,
           videoTotals: saved.videoTotals || {},
           subtitleTotals: saved.subtitleTotals || {},
           audioTotals: saved.audioTotals || {},
+          videoSizeIsEstimate: saved.videoSizeIsEstimate || {},
+          subtitleSizeIsEstimate: saved.subtitleSizeIsEstimate || {},
+          audioSizeIsEstimate: saved.audioSizeIsEstimate || {},
           subtitleInfo: saved.subtitleInfo || null,
           totalDuration: saved.totalDuration || 0,
           done: saved.done ?? false // Assume still in progress unless we have a way to know
@@ -574,6 +681,45 @@ async function probeYT(url) {
     document.getElementById('yt-content').innerHTML = `
       <div class="empty"><p style="color:var(--red)">Probe failed: ${e.message}</p></div>`;
   }
+}
+
+function buildNoSizeYouTubeProbe(quick, url) {
+  const contentType = quick?.contentType || 'video';
+  const isPlaylist = contentType === 'playlist' || contentType === 'mix_playlist';
+  const heights = [2160, 1440, 1080, 720, 480, 360, 240, 144];
+  const videoFormats = heights.map(height => ({
+    label: `${height}p`,
+    height,
+    size: null,
+    sizeIsEstimate: true,
+    available: true,
+    isRecommended: height === 720
+  }));
+  let playlistId = null;
+  try {
+    playlistId = new URL(url).searchParams.get('list');
+  } catch {}
+
+  return {
+    platform: 'youtube',
+    contentType,
+    title: isPlaylist ? 'YouTube Playlist' : 'YouTube Media',
+    playlistId,
+    itemCount: undefined,
+    duration: 0,
+    videoFormats: isPlaylist ? [] : videoFormats,
+    videoSubFormats: [],
+    audioFormats: _defaultAudioFmts(),
+    videoTotals: Object.fromEntries(heights.map(height => [height, null])),
+    subtitleTotals: Object.fromEntries(heights.map(height => [height, null])),
+    videoSubTotals: Object.fromEntries(heights.map(height => [height, null])),
+    audioTotals: Object.fromEntries(['mp3', 'm4a', 'aac', 'opus', 'flac', 'wav', 'ogg'].map(format => [format, null])),
+    subtitleInfo: { hasSubtitles: false, languages: [], subOverheadBytes: 0 },
+    subtitleLangs: [],
+    enriching: false,
+    actions: quick?.actions || [],
+    sizeMode: 'N'
+  };
 }
 
 // ── YouTube render — Stage 1 (instant placeholder) ────────────────
@@ -638,9 +784,11 @@ function renderYTFull(probe, url) {
       </div>
     </div>
     <div id="yt-actions">
+      ${renderSizeModeControl()}
       ${isPlaylist ? renderYTPlaylistUI(probe) : renderYTVideoTabs(probe)}
     </div>`;
 
+  wireSizeModeControl();
   if (!isPlaylist) {
     // Set up subtitle language selector for video+subs panel
     const subsPanel = document.getElementById('yt-panel-subs');
@@ -738,7 +886,7 @@ function renderYTVideoPanel(probe) {
       ${f.available ? `data-yt-action="download_video" data-quality="${f.height || 'best'}"` : 'disabled'}>
       <span class="yt-q-idx">[${i}]</span>
       <span class="yt-q-label">${f.height}p</span>
-      <span class="yt-q-size">${f.sizeIsEstimate ? '~' : ''}${fmtSize(f.size) || '?'}</span>
+      <span class="yt-q-size">${sizeText(f.size, f.sizeIsEstimate)}</span>
     </button>`).join('');
 
   return `
@@ -764,7 +912,7 @@ function videoRow(f, idx) {
       ${f.label}${f.isRecommended ? ' ⭐' : ''}${badgeHtml}
       ${meta ? `<br><span style="font-weight:400">${meta}</span>` : ''}
     </span>
-    <span class="yt-q-size">${f.available ? `${f.sizeIsEstimate ? '~' : ''}${fmtSize(f.size) || '?'}` : 'N/A'}</span>
+    <span class="yt-q-size">${f.available ? sizeText(f.size, f.sizeIsEstimate) : 'N/A'}</span>
   </button>`;
 }
 
@@ -813,7 +961,7 @@ function renderYTSubsPanel(probe) {
       ${f.available ? `data-yt-action="download_video_subs" data-quality="${f.height || 'best'}"` : 'disabled'}>
       <span class="yt-q-idx">[${i}]</span>
       <span class="yt-q-label">${f.height}p</span>
-      <span class="yt-q-size">${f.sizeIsEstimate ? '~' : ''}${fmtSize(f.size) || '?'}</span>
+      <span class="yt-q-size">${sizeText(f.size, f.sizeIsEstimate)}</span>
     </button>`).join('');
 
   const subsOnlyRow = `
@@ -847,7 +995,7 @@ function renderYTAudioPanel(probe) {
         ${f.label}${f.star ? ' ⭐' : ''}${directTag}
         ${meta ? `<br><span style="font-weight:400">${meta}</span>` : ''}
       </span>
-      <span class="yt-q-size">${f.sizeIsEstimate ? '~' : ''}${fmtSize(f.size)}</span>
+      <span class="yt-q-size">${sizeText(f.size, f.sizeIsEstimate)}</span>
     </button>`;
   }).join('');
 
@@ -873,7 +1021,18 @@ function renderYTPlaylistUI(probe) {
   const langs = (probe.subtitleInfo && probe.subtitleInfo.languages) || probe.subtitleLangs || [];
   const defaultLang = (state.settings?.youtube?.autoSubtitleLang) || 'en';
 
-  const loading = `<span id="pl-loading-tag" style="font-size:10px;color:var(--text3)"> Calculating…</span>`;
+  const sizeStatus = probe.sizeMode === 'N'
+    ? 'Sizes off'
+    : probe.sizeMode === 'A'
+      ? 'Average estimate'
+      : probe.enriching
+        ? 'Calculating…'
+        : probe.partial
+          ? `Partial (${probe.skipped || 0} skipped, ${probe.missingSizeCount || 0} sizes unavailable)`
+          : probe.done
+            ? 'Sizes ready'
+            : 'Sizes pending';
+  const loading = `<span id="pl-loading-tag" style="font-size:10px;color:var(--text3)"> ${sizeStatus}</span>`;
 
   const qualities = [
     { h: 2160, label: '4K'    },
@@ -886,7 +1045,7 @@ function renderYTPlaylistUI(probe) {
   const videoRows = qualities.map(({ h, label }) => `
     <button class="yt-quality-row" data-pl-action="download_playlist" data-quality="${h}">
       <span class="yt-q-label">${label}</span>
-      <span class="yt-q-size" id="pl-v-${h}" title="Total size for all ${cnt} videos">${fmtSize(vt[h]) || '?'}</span>
+      <span class="yt-q-size" id="pl-v-${h}" title="Total size for all ${cnt} videos">${sizeText(vt[h], probe.videoSizeIsEstimate?.[h])}</span>
     </button>`).join('');
 
   // Video + subtitles rows
@@ -894,7 +1053,7 @@ function renderYTPlaylistUI(probe) {
   const subsVideoRows = qualities.map(({ h, label }) => `
     <button class="yt-quality-row" data-pl-action="download_playlist_subs" data-quality="${h}">
       <span class="yt-q-label">${label}</span>
-      <span class="yt-q-size" id="pl-vs-${h}" title="Total size for all ${cnt} videos">${fmtSize((probe.videoTotals?.[h] || 0) + (probe.subtitleTotals?.[h] || 0)) || '?'}</span>
+      <span class="yt-q-size" id="pl-vs-${h}" title="Total size for all ${cnt} videos">${sizeText(probe.videoSubTotals?.[h] ?? ((probe.videoTotals?.[h] || 0) + (probe.subtitleTotals?.[h] || 0)), true)}</span>
     </button>`).join('');
 
   // Audio-only rows
@@ -906,7 +1065,7 @@ function renderYTPlaylistUI(probe) {
   ].map(({ fmt, label }) => `
     <button class="yt-quality-row" data-pl-action="download_playlist_audio" data-audiofmt="${fmt}">
       <span class="yt-q-label">${label}</span>
-      <span class="yt-q-size" id="pl-a-${fmt}" title="Total audio size">${fmtSize(at[fmt]) || '?'}</span>
+      <span class="yt-q-size" id="pl-a-${fmt}" title="Total audio size">${sizeText(at[fmt], probe.audioSizeIsEstimate?.[fmt])}</span>
     </button>`).join('');
 
   const progressBar = `
@@ -920,7 +1079,7 @@ function renderYTPlaylistUI(probe) {
   return `
     <div class="yt-quality-label" style="margin-bottom:6px">
       Playlist — ${cnt} videos ${dur}
-      ${probe.enriching ? loading : ''}
+      ${loading}
     </div>
 
     <!-- Tab bar: same style as single-video tabs -->
@@ -981,8 +1140,16 @@ function updatePlaylistProgress(msg) {
     state.ytProbe.videoTotals = { ...vt };
     state.ytProbe.subtitleTotals = { ...st };
     state.ytProbe.audioTotals = { ...at };
+    state.ytProbe.videoSizeIsEstimate = msg.videoSizeIsEstimate || {};
+    state.ytProbe.subtitleSizeIsEstimate = msg.subtitleSizeIsEstimate || {};
+    state.ytProbe.audioSizeIsEstimate = msg.audioSizeIsEstimate || {};
+    state.ytProbe.partial = Boolean(msg.partial);
+    state.ytProbe.skipped = msg.skipped || 0;
+    state.ytProbe.missingSizeCount = msg.missingSizeCount || 0;
+    state.ytProbe.enriching = !msg.done;
+    state.ytProbe.done = Boolean(msg.done);
 
-    if (msg.totalDuration != null) {
+    if (msg.done && !msg.partial && msg.totalDuration > 0) {
       state.ytProbe.duration = msg.totalDuration;
     }
   }
@@ -1000,7 +1167,7 @@ function updatePlaylistProgress(msg) {
     // Update Video tab
     if (videoBytes > 0) {
       const videoEl = document.getElementById(`pl-v-${h}`);
-      if (videoEl) videoEl.textContent = fmtSize(videoBytes);
+      if (videoEl) videoEl.textContent = sizeText(videoBytes, msg.videoSizeIsEstimate?.[h], !msg.done || msg.partial);
     }
 
     // Update Video+Subs tab: video size + subtitle overhead
@@ -1008,7 +1175,7 @@ function updatePlaylistProgress(msg) {
     const totalBytes = videoBytes + subtitleBytes;
     if (totalBytes > 0) {
       const subsEl = document.getElementById(`pl-vs-${h}`);
-      if (subsEl) subsEl.textContent = fmtSize(totalBytes);
+      if (subsEl) subsEl.textContent = sizeText(totalBytes, true, !msg.done || msg.partial);
     }
   }
 
@@ -1016,7 +1183,7 @@ function updatePlaylistProgress(msg) {
   for (const [fmt, bytes] of Object.entries(at)) {
     if (bytes > 0) {
       const el = document.getElementById(`pl-a-${fmt}`);
-      if (el) el.textContent = fmtSize(bytes);
+      if (el) el.textContent = sizeText(bytes, msg.audioSizeIsEstimate?.[fmt], !msg.done || msg.partial);
     }
   }
 
@@ -1050,14 +1217,15 @@ function updatePlaylistProgress(msg) {
 
     bar.style.display = msg.done ? 'none' : 'block';
 
-    const pct = Math.round((msg.completed / msg.total) * 100);
+    const scanned = Math.min(msg.total, (msg.completed || 0) + (msg.skipped || 0));
+    const pct = Math.round((scanned / msg.total) * 100);
 
     if (fill) fill.style.width = pct + '%';
 
     if (label) {
       label.textContent = msg.done
-        ? ''
-        : `Scanning ${msg.completed}/${msg.total} videos (${pct}%)…`;
+        ? (msg.partial ? `Finished; ${msg.skipped} skipped, ${msg.missingSizeCount || 0} sizes unavailable` : 'Complete')
+        : `Sizing ${scanned}/${msg.total} videos (${pct}%)…`;
     }
   };
 
@@ -1073,10 +1241,13 @@ function updatePlaylistProgress(msg) {
     'pl-progress-subs-label'
   );
 
-  // Remove "Calculating…" tag once done
-  if (msg.done) {
-    const tag = document.getElementById('pl-loading-tag');
-    if (tag) tag.remove();
+  const statusTag = document.getElementById('pl-loading-tag');
+  if (statusTag) {
+    statusTag.textContent = msg.done
+      ? (msg.partial
+        ? ` Partial (${msg.skipped} skipped, ${msg.missingSizeCount || 0} sizes unavailable)`
+        : ' Sizes ready')
+      : ` Sizing ${Math.min(msg.total, (msg.completed || 0) + (msg.skipped || 0))}/${msg.total}…`;
   }
 
   // Update total duration
@@ -1240,6 +1411,8 @@ document.querySelectorAll('[data-pl-action]').forEach(btn => {
 const TYPE_COLOURS = {
   HLS:  { bg: '#fef3c7', border: '#d97706', text: '#92400e' },
   DASH: { bg: '#ede9fe', border: '#7c3aed', text: '#4c1d95' },
+  HDS:  { bg: '#e0e7ff', border: '#4338ca', text: '#312e81' },
+  MSS:  { bg: '#cffafe', border: '#0891b2', text: '#164e63' },
   MP4:  { bg: '#dcfce7', border: '#16a34a', text: '#14532d' },
   WebM: { bg: '#dbeafe', border: '#2563eb', text: '#1e3a8a' },
   MKV:  { bg: '#f0fdf4', border: '#15803d', text: '#14532d' },
@@ -1321,7 +1494,12 @@ function renderStreams(container, streams) {
           );
         });
         if (result.jobId && abortBtn) abortBtn.dataset.jobId = result.jobId;
-        toast('Stream download started', 'success');
+        if (result.serverQueueId) {
+          if (abortBtn) abortBtn.style.display = 'none';
+          toast('Added to the local downloader queue', 'success');
+        } else {
+          toast('Stream download started', 'success');
+        }
         setTimeout(() => switchTab('queue'), 500);
       } catch (error) {
         console.error('[Stream] Download error:', error);
@@ -1660,9 +1838,10 @@ function renderIG(url) {
   slideInput?.addEventListener('input', updatePreview);
 
   // Reel downloads
-  document.getElementById('ig-dl-reel')?.addEventListener('click', () => {
+  document.getElementById('ig-dl-reel')?.addEventListener('click', async () => {
+    const { title, options } = await getInstagramReelQueueTitle(url);
     startDownload({ url, action: 'download_reel', platform: 'instagram',
-      title: 'IG Reel', options: {} });
+      title, options });
   });
   document.getElementById('ig-dl-reel-audio')?.addEventListener('click', () => {
     const fmt = document.getElementById('ig-reel-audio-fmt')?.value || 'mp3';
@@ -1694,11 +1873,89 @@ function detectIGTypeFromUrl(url) {
   return 'unknown';
 }
 
+async function getInstagramPageUsername(url) {
+  if (!state.currentTabId || !chrome.scripting?.executeScript) return '';
+
+  try {
+    const [result] = await chrome.scripting.executeScript({
+      target: { tabId: state.currentTabId },
+      args: [url],
+      func: targetUrl => {
+        const target = new URL(targetUrl);
+        const current = new URL(location.href);
+        if (!(current.hostname === 'instagram.com' || current.hostname.endsWith('.instagram.com')) ||
+            target.pathname.replace(/\/+$/, '') !== current.pathname.replace(/\/+$/, '')) {
+          return '';
+        }
+
+        const candidates = [
+          document.querySelector('meta[property="og:title"]')?.content,
+          document.title
+        ].filter(Boolean);
+
+        for (const candidate of candidates) {
+          const handle = candidate.match(/^\s*[^(@]*\(@?([A-Za-z0-9._]{1,30})\)\s*[·•]\s*Instagram/i)
+            || candidate.match(/^\s*@?([A-Za-z0-9._]{1,30})\s+(?:on Instagram|[·•]\s*Instagram)\b/i);
+          if (handle) return handle[1];
+        }
+
+        const reserved = new Set([
+          'about', 'accounts', 'direct', 'explore', 'legal', 'p', 'privacy',
+          'reel', 'reels', 'stories', 'terms', 'tv'
+        ]);
+        for (const anchor of document.querySelectorAll('a[href]')) {
+          const parts = new URL(anchor.href).pathname.split('/').filter(Boolean);
+          if (parts.length === 1 &&
+              /^[A-Za-z0-9._]{1,30}$/.test(parts[0]) &&
+              !reserved.has(parts[0].toLowerCase())) {
+            return parts[0];
+          }
+        }
+
+        return '';
+      }
+    });
+    return String(result?.result || '').trim();
+  } catch (error) {
+    console.warn('Could not read the Instagram page username.', error);
+    return '';
+  }
+}
+
+async function getInstagramReelQueueTitle(url) {
+  let username = await getInstagramPageUsername(url);
+  if (!username) {
+    try {
+      const metadata = await api('POST', '/probe/deep', { url, tabId: state.currentTabId });
+      username = String(metadata.uploader || '').trim().replace(/^@/, '');
+    } catch (error) {
+      console.warn('Could not resolve Instagram reel uploader; using the default queue title.', error);
+    }
+  }
+
+  if (!username) return { title: 'IG Reel', options: {} };
+
+  const activeReels = state.queue.filter(item =>
+    item.platform === 'instagram' &&
+    item.action === 'download_reel' &&
+    (item.status === 'queued' || item.status === 'downloading') &&
+    String(item.options?.instagramUsername || '').toLocaleLowerCase() === username.toLocaleLowerCase()
+  );
+  const existing = activeReels.find(item => item.url === url);
+  const title = existing?.title || (activeReels.length
+    ? `${username}_${activeReels.length + 1}`
+    : username);
+
+  return { title, options: { instagramUsername: username } };
+}
+
 // Legacy stub — no longer used but kept to avoid reference errors
 async function refreshIGSlideState() {}
 
 // ── Generic probing ───────────────────────────────────────────────────────────
 async function probeGeneric(url) {
+  const requestId = ++genericProbeRequestId;
+  state.currentUrl = url;
   document.getElementById('gen-loading').style.display = 'block';
   document.getElementById('gen-content').innerHTML = '';
 
@@ -1709,16 +1966,100 @@ async function probeGeneric(url) {
     return;
   }
 
+  if (getSizeMode() === 'N') {
+    document.getElementById('gen-loading').style.display = 'none';
+    renderGenericNoSizes(url);
+    return;
+  }
+
   try {
     const probe = await api('POST', '/probe/deep', { url, tabId: state.currentTabId });
+    if (requestId !== genericProbeRequestId) return;
     state.genProbe = probe;
     document.getElementById('gen-loading').style.display = 'none';
     renderGenericFull(probe, url);
   } catch (e) {
+    if (requestId !== genericProbeRequestId) return;
     document.getElementById('gen-loading').style.display = 'none';
     document.getElementById('gen-content').innerHTML =
       `<div class="empty"><p style="color:var(--text3)">No downloadable media found on this page.</p></div>`;
   }
+}
+
+function renderGenericNoSizes(url) {
+  const c = document.getElementById('gen-content');
+  let hostname = 'Media';
+  try { hostname = new URL(url).hostname; } catch {}
+
+  c.innerHTML = `
+    <div class="media-card">
+      <div class="media-card-inner">
+        <div class="thumb-wrap">${icon('video', 28)}</div>
+        <div class="media-meta">
+          <div class="media-title">${escHtml(hostname)}</div>
+          <div class="media-sub"><span class="pill blue">Size lookup off</span></div>
+        </div>
+      </div>
+    </div>
+    <div id="gen-actions">
+      ${renderSizeModeControl()}
+      <div class="yt-quality-label">Choose a quality cap; the downloader will select an available format.</div>
+      <div class="yt-quality-list">
+        ${[2160, 1440, 1080, 720, 480, 360].map(height => `
+          <button class="yt-quality-row" data-gen-quality="${height}">
+            <span class="yt-q-label">${height}p or lower</span><span class="yt-q-size">—</span>
+          </button>`).join('')}
+      </div>
+      <div class="yt-quality-label" style="margin-top:8px">Audio only</div>
+      <div class="yt-quality-list">
+        ${['mp3', 'm4a', 'aac', 'opus', 'flac', 'wav', 'ogg'].map(format => `
+          <button class="yt-quality-row" data-gen-audiofmt="${format}">
+            <span class="yt-q-label">${format.toUpperCase()}</span><span class="yt-q-size">—</span>
+          </button>`).join('')}
+      </div>
+    </div>`;
+
+  wireSizeModeControl();
+  c.querySelectorAll('[data-gen-quality]').forEach(btn => {
+    btn.addEventListener('click', () => startDownload({
+      url,
+      action: 'download_video',
+      platform: 'generic',
+      title: hostname,
+      options: { quality: btn.dataset.genQuality }
+    }));
+  });
+  c.querySelectorAll('[data-gen-audiofmt]').forEach(btn => {
+    btn.addEventListener('click', () => startDownload({
+      url,
+      action: 'download_video',
+      platform: 'generic',
+      title: hostname,
+      options: { audioOnly: true, format: btn.dataset.genAudiofmt }
+    }));
+  });
+}
+
+function applyAverageModeToGenericProbe(probe) {
+  const duration = Number(probe.duration);
+  const averageVideoKbps = { 144: 150, 240: 350, 360: 650, 480: 1200, 720: 2300, 1080: 5000, 1440: 9000, 2160: 18000 };
+  const averageAudioKbps = { mp3: 192, m4a: 128, aac: 160, opus: 160, flac: 900, wav: 1411, ogg: 160 };
+  const audioFormats = (probe.audioFormats || []).map(format => ({
+    ...format,
+    size: duration > 0
+      ? Math.round(duration * 125 * (averageAudioKbps[format.fmt] || format.bitrate || 160))
+      : null,
+    sizeIsEstimate: true
+  }));
+  const formats = (probe.formats || []).map(format => {
+    const videoKbps = averageVideoKbps[format.height] || averageVideoKbps[1080];
+    return {
+      ...format,
+      size: duration > 0 ? Math.round(duration * 125 * videoKbps) : null,
+      sizeIsEstimate: true
+    };
+  });
+  return { ...probe, formats, audioFormats };
 }
 
 function renderGenericFull(probe, url) {
@@ -1728,9 +2069,17 @@ function renderGenericFull(probe, url) {
     return;
   }
 
-  const protocolLabel = { hls: 'HLS Stream (m3u8)', dash: 'DASH Stream', direct: 'Direct File', page: 'Web Page' }[probe.protocol] || '';
-  const formats = probe.formats || [];
-  const audioFormats = probe.audioFormats || [];
+  const displayProbe = getSizeMode() === 'A' ? applyAverageModeToGenericProbe(probe) : probe;
+  const protocolLabel = {
+    hls: 'HLS Stream (m3u8)',
+    dash: 'DASH Stream',
+    hds: 'HDS Stream (f4m)',
+    smoothstreaming: 'Smooth Streaming (ISM)',
+    direct: 'Direct File',
+    page: 'Web Page'
+  }[probe.protocol] || '';
+  const formats = displayProbe.formats || [];
+  const audioFormats = displayProbe.audioFormats || [];
 
   c.innerHTML = `
     <div class="media-card">
@@ -1747,6 +2096,7 @@ function renderGenericFull(probe, url) {
       </div>
     </div>
     <div id="gen-actions">
+      ${renderSizeModeControl()}
       ${formats.length ? renderGenericQualityList(formats) : `
         <div class="actions">
           <button class="btn btn-primary" id="gen-dl-video">${icon('video')} <span class="btn-label">Download Video</span></button>
@@ -1755,6 +2105,7 @@ function renderGenericFull(probe, url) {
       ${formats.length && audioFormats.length ? renderGenericAudioList(audioFormats) : ''}
     </div>`;
 
+  wireSizeModeControl();
   const vBtn = document.getElementById('gen-dl-video');
   const aBtn = document.getElementById('gen-dl-audio');
   if (vBtn) vBtn.onclick = () => startDownload({ url, action: 'download_video', platform: 'generic', title: probe.title });
@@ -1786,7 +2137,7 @@ function renderGenericQualityList(formats) {
         <button class="yt-quality-row" data-gen-quality="${f.height || 'best'}" data-format-id="${f.format_id || ''}">
           <span class="yt-q-idx">[${i}]</span>
           <span class="yt-q-label">${f.label}</span>
-          <span class="yt-q-size">${fmtSize(f.size)}</span>
+          <span class="yt-q-size">${sizeText(f.size, f.sizeIsEstimate)}</span>
         </button>`).join('')}
     </div>`;
 }
@@ -1798,7 +2149,7 @@ function renderGenericAudioList(audioFormats) {
       ${audioFormats.map(f => `
         <button class="yt-quality-row${f.star ? ' yt-q-star' : ''}" data-gen-audiofmt="${f.fmt}">
           <span class="yt-q-label">${f.label}${f.star ? ' ⭐' : ''}</span>
-          <span class="yt-q-size">${fmtSize(f.size)}</span>
+          <span class="yt-q-size">${sizeText(f.size, f.sizeIsEstimate)}</span>
         </button>`).join('')}
     </div>`;
 }
@@ -1904,10 +2255,49 @@ function updateQueueItemProgress(id, progress) {
 }
 
 function updateQueuePlaylistCount(id, downloaded, total) {
-  const count = document.querySelector(`[data-qid="${id}"] .qi-playlist-count`);
-  if (count && Number.isFinite(Number(total))) {
-    count.textContent = `${Math.min(Number(downloaded) || 0, Number(total))} / ${Number(total)} videos`;
+  const count = document.querySelector(`[data-qid="${id}"] .qi-download-count`);
+  if (!count) return;
+
+  const queueItem = state.queue.find(item => item.id === id);
+  const knownTotal = Number(total ?? queueItem?.options?.playlistTotal);
+  const hasTotal = Number.isFinite(knownTotal) && knownTotal > 0;
+  const completed = Math.max(0, Number(downloaded) || 0);
+  const label = queueItem?.action?.includes('audio') ? 'tracks' : 'videos';
+  count.textContent = `${hasTotal ? Math.min(completed, knownTotal) : completed} / ${hasTotal ? knownTotal : '?'} ${label}`;
+}
+
+function isSingleMediaDownload(item) {
+  if (item.platform === 'youtube') return !item.action?.startsWith('download_playlist');
+  if (item.platform === 'generic') return true;
+  if (item.platform !== 'instagram') return false;
+  return [
+    'download_reel', 'download_story', 'download_reel_audio', 'download_story_audio',
+    'download_video', 'download_audio', 'download_photo', 'download_slide',
+    'download_slide_audio', 'download_current_slide', 'download_selected_slide'
+  ].includes(item.action);
+}
+
+function renderDownloadCount(item) {
+  const isPlaylist = item.platform === 'youtube' && item.action?.startsWith('download_playlist');
+  if (isPlaylist) {
+    const rawTotal = Number(item.options?.playlistTotal);
+    const hasTotal = Number.isFinite(rawTotal) && rawTotal > 0;
+    const downloaded = Math.max(0, Number(item.options?.playlistDownloaded) || 0);
+    const label = item.action.includes('audio') ? 'tracks' : 'videos';
+    return `${hasTotal ? Math.min(downloaded, rawTotal) : downloaded} / ${hasTotal ? rawTotal : '?'} ${label}`;
   }
+
+  return isSingleMediaDownload(item) ? '1 / 1' : '';
+}
+
+function escapeQueueTitle(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[character]);
 }
 
 function renderQueue() {
@@ -1926,19 +2316,15 @@ function renderQueue() {
     const isActive = item.status === 'downloading';
     const isDone = item.status === 'complete';
     const isFailed = item.status === 'failed';
-    const playlistTotal = item.platform === 'youtube' && item.action?.startsWith('download_playlist')
-      ? Number(item.options?.playlistTotal)
-      : 0;
-    const playlistDownloaded = playlistTotal > 0
-      ? Math.min(playlistTotal, Number(item.options?.playlistDownloaded) || 0)
-      : 0;
-    const playlistCount = playlistTotal > 0
-      ? `<span class="qi-playlist-count">${playlistDownloaded} / ${playlistTotal} videos</span>`
+    const countText = renderDownloadCount(item);
+    const downloadCount = countText
+      ? `<span class="qi-download-count">${countText}</span>`
       : '';
+    const title = escapeQueueTitle(item.title || item.url);
 
     return `<div class="queue-item" data-qid="${item.id}">
       <div class="qi-header">
-        <div class="qi-title" title="${item.title || item.url}">${item.title || item.url}${playlistCount}</div>
+        <div class="qi-title" title="${title}">${title}${downloadCount}</div>
         <div class="qi-status ${statusClass}">${
           isActive ? `<div class="spinner" style="width:12px;height:12px;border-width:1.5px"></div>` : ''
         } ${item.status}</div>

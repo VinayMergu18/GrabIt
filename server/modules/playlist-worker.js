@@ -8,17 +8,9 @@
  *   2. Broadcast a `playlist_progress` WS event so the UI can show live totals.
  *   3. Cache each video's metadata for later single-video probes.
  *
- * Design rationale:
- *   - MAX_WORKERS = 5: empirically avoids YouTube 429 throttling while still
- *     being 5× faster than sequential probing.
- *   - Each worker uses the same cookies as regular probing.
- *   - Unavailable/deleted/private videos are silently skipped (counted in
- *     `skipped`). The UI already knows the video is unavailable from the flat
- *     probe title field.
- *   - We cap at PROBE_LIMIT entries to avoid hour-long probes for 1000-video
- *     playlists. Size totals are extrapolated linearly for the remainder.
- *   - Callers get a `cancel()` function to abort in-flight work if the user
- *     navigates away.
+ * The first workers are spread across the playlist for representative early
+ * progress. Every entry is then probed; totals remain partial until completion.
+ * Callers can abort in-flight processes when the user changes size mode.
  */
 
 'use strict';
@@ -33,7 +25,6 @@ const { broadcastPlaylistProgress }   = require('./websocket');
 const { buildFullFormatsFromMeta }    = require('./detector');
 
 const MAX_WORKERS  = 5;
-const PROBE_LIMIT  = 200; // max videos to individually probe per playlist
 const EXEC_TIMEOUT = 25000;
 const EXEC_BUFFER  = 20 * 1024 * 1024;
 
@@ -54,48 +45,57 @@ const AUDIO_FMTS   = ['mp3', 'm4a', 'aac', 'opus', 'flac', 'wav', 'ogg'];
  * @returns {{ cancel: () => void }} control handle
  */
 
-function startPlaylistEnrichment(playlistId, tabId, entries, cookieFile) {
+function startPlaylistEnrichment(playlistId, tabId, entries, cookieFile, scanId, onProgress) {
   let cancelled = false;
-  const cancel  = () => { cancelled = true; };
+  const activeControllers = new Set();
+  const cancel = () => {
+    cancelled = true;
+    for (const controller of activeControllers) controller.abort();
+  };
 
-  const probeEntries = entries.slice(0, PROBE_LIMIT);
-  const total        = entries.length;
-  const probeCount   = probeEntries.length;
-
-// Accumulators
-const videoTotals = Object.fromEntries(TIER_HEIGHTS.map(h => [h, 0]));
-const subtitleTotals = Object.fromEntries(TIER_HEIGHTS.map(h => [h, 0]));
-const audioTotals = Object.fromEntries(AUDIO_FMTS.map(f => [f, 0]));
-const totalDuration = { value: 0 };
-
-// Aggregated subtitle languages across the playlist.
-// Map keeps one entry per language and lets manual subtitles win over auto.
-const subtitleLanguages = new Map();
-
-// console.log('entries:', entries);
-// console.log('Array?', Array.isArray(entries));
-// console.log('type:', typeof entries);
+  const probeEntries = _prioritizeSpread(entries);
+  const total = entries.length;
+  const videoTotals = Object.fromEntries(TIER_HEIGHTS.map(h => [h, 0]));
+  const subtitleTotals = Object.fromEntries(TIER_HEIGHTS.map(h => [h, 0]));
+  const audioTotals = Object.fromEntries(AUDIO_FMTS.map(f => [f, 0]));
+  const videoSizeIsEstimate = Object.fromEntries(TIER_HEIGHTS.map(h => [h, false]));
+  const subtitleSizeIsEstimate = Object.fromEntries(TIER_HEIGHTS.map(h => [h, true]));
+  const audioSizeIsEstimate = Object.fromEntries(AUDIO_FMTS.map(f => [f, false]));
+  const totalDuration = { value: 0 };
+  const subtitleLanguages = new Map();
 
   let completed = 0;
   let skipped   = 0;
+  let missingSizeCount = 0;
 
-  // Broadcast initial state immediately
-  _broadcast(playlistId, tabId, {
-    completed,
-    total: probeCount,
-    skipped,
-    videoTotals: { ...videoTotals },
-    subtitleTotals: { ...subtitleTotals },
-    audioTotals: { ...audioTotals },
-    subtitleInfo: {
-      hasSubtitles: false,
-      languages: [],
-      subOverheadBytes: 0
-    },
-    totalDuration: 0,
-    done: false
-  });
-  // Run the worker pool
+  const reportProgress = done => {
+    const progress = {
+      scanId,
+      completed,
+      total,
+      skipped,
+      partial: skipped > 0 || missingSizeCount > 0,
+      missingSizeCount,
+      videoTotals: { ...videoTotals },
+      subtitleTotals: { ...subtitleTotals },
+      audioTotals: { ...audioTotals },
+      videoSizeIsEstimate: { ...videoSizeIsEstimate },
+      subtitleSizeIsEstimate: { ...subtitleSizeIsEstimate },
+      audioSizeIsEstimate: { ...audioSizeIsEstimate },
+      subtitleInfo: {
+        hasSubtitles: subtitleLanguages.size > 0,
+        languages: Array.from(subtitleLanguages.values()),
+        subOverheadBytes: subtitleTotals[144]
+      },
+      totalDuration: totalDuration.value,
+      done
+    };
+    _broadcast(playlistId, tabId, progress);
+    onProgress?.(progress);
+  };
+
+  reportProgress(false);
+
   _runPool(probeEntries, MAX_WORKERS, async (entry) => {
     if (cancelled) return;
 
@@ -103,37 +103,44 @@ const subtitleLanguages = new Map();
     const url     = entry.webpage_url || `https://www.youtube.com/watch?v=${videoId}`;
 
     try {
-      // Check format cache first (avoids redundant yt-dlp calls)
       let formats = formatCache.get(videoId);
+      let duration = entry.duration || 0;
 
       if (!formats) {
-        const meta = await _probeVideo(url, cookieFile);
-        if (!meta) { skipped++; return; }
+        const controller = new AbortController();
+        activeControllers.add(controller);
+        let meta;
+        try {
+          meta = await _probeVideo(url, cookieFile, controller.signal);
+        } finally {
+          activeControllers.delete(controller);
+        }
+        if (cancelled) return;
+        if (!meta) {
+          skipped++;
+          reportProgress(false);
+          return;
+        }
 
         videoCache.set(videoId, meta);
         formats = buildFullFormatsFromMeta(meta);
         formatCache.set(videoId, formats);
-        totalDuration.value += meta.duration || 0;
+        duration = meta.duration || duration;
+      } else {
+        duration = videoCache.get(videoId)?.duration || duration;
       }
+      totalDuration.value += duration;
 
-      // Accumulate subtitle languages across all videos.
-      // If the same language exists as both manual and automatic,
-      // keep the manual version.
       const subInfo = formats.subtitleInfo;
-
       if (subInfo?.languages?.length) {
         for (const lang of subInfo.languages) {
           const existing = subtitleLanguages.get(lang.code);
-
           if (!existing || (lang.isManual && !existing.isManual)) {
             subtitleLanguages.set(lang.code, { ...lang });
           }
         }
       }
 
-      // Accumulate subtitle overhead per quality tier.
-      // buildFullFormatsFromMeta() already adds subtitle overhead to
-      // videoSubFormats, so use the difference between the two ladders.
       const videoFormats = formats.videoFormats || [];
       const videoSubFormats = formats.videoSubFormats || [];
 
@@ -141,137 +148,72 @@ const subtitleLanguages = new Map();
         const videoBest = videoFormats
           .filter(f => f.available && f.size && f.height <= tier)
           .sort((a, b) => b.height - a.height)[0];
-
         const subBest = videoSubFormats
           .filter(f => f.available && f.size && f.height <= tier)
           .sort((a, b) => b.height - a.height)[0];
 
         if (videoBest && subBest) {
-          const overhead = Math.max(0, subBest.size - videoBest.size);
-          subtitleTotals[tier] += overhead;
+          subtitleTotals[tier] += Math.max(0, subBest.size - videoBest.size);
+        }
+
+        const best = videoFormats
+          .filter(f => f.available && f.size && f.height <= tier)
+          .sort((a, b) => b.height - a.height)[0];
+        if (best) {
+          videoTotals[tier] += best.size;
+          videoSizeIsEstimate[tier] ||= Boolean(best.sizeIsEstimate);
+        } else {
+          videoSizeIsEstimate[tier] = true;
+          missingSizeCount++;
         }
       }
 
-      // Accumulate video sizes per quality tier.
-      // Subtitle overhead is kept separate from videoTotals.
-          for (const tier of TIER_HEIGHTS) {
-          const best = videoFormats
-          .filter(f => f.available && f.size && f.height <= tier)
-          .sort((a, b) => b.height - a.height)[0];
-
-if (best) {
-  videoTotals[tier] += best.size;
-}
-      }
-      // Accumulate audio format sizes
       for (const fmt of AUDIO_FMTS) {
         const match = formats.audioFormats.find(f => f.fmt === fmt);
-        if (match?.size) audioTotals[fmt] += match.size;
+        if (match?.size) {
+          audioTotals[fmt] += match.size;
+          audioSizeIsEstimate[fmt] ||= Boolean(match.sizeIsEstimate);
+        } else {
+          audioSizeIsEstimate[fmt] = true;
+          missingSizeCount++;
+        }
       }
       completed++;
-    } catch {
+    } catch (error) {
+      if (cancelled) return;
       skipped++;
+      console.warn(`[PlaylistProbe] Failed to size ${videoId}:`, error.message);
     }
 
     if (cancelled) return;
-
-    // Broadcast progress after every completed video
-    const videoTotalsExtrap = _extrapolate(
-      videoTotals,
-      completed,
-      probeCount,
-      total
-    );
-    const subtitleTotalsExtrap = _extrapolate(
-      subtitleTotals,
-      completed,
-      probeCount,
-      total
-    );
-    const audioTotalsExtrap = _extrapolate(
-      audioTotals,
-      completed,
-      probeCount,
-      total
-    );
-    const totalSubtitleOverheadEst = (subtitleTotalsExtrap && subtitleTotalsExtrap[144]) || 0;
-
-    _broadcast(playlistId, tabId, {
-      completed,
-      total: probeCount,
-      skipped,
-
-      videoTotals: videoTotalsExtrap,
-      subtitleTotals: subtitleTotalsExtrap,
-      audioTotals: audioTotalsExtrap,
-
-      subtitleInfo: {
-        hasSubtitles: subtitleLanguages.size > 0,
-        languages: Array.from(subtitleLanguages.values()),
-        subOverheadBytes: totalSubtitleOverheadEst
-      },
-
-      totalDuration: totalDuration.value,
-      done: false
-    });
+    reportProgress(false);
   }).then(() => {
     if (cancelled) return;
-    const videoTotalsExtrap = _extrapolate(
-      videoTotals,
-      completed,
-      probeCount,
-      total
-    );
-    const subtitleTotalsExtrap = _extrapolate(
-      subtitleTotals,
-      completed,
-      probeCount,
-      total
-    );
-    const audioTotalsExtrap = _extrapolate(
-      audioTotals,
-      completed,
-      probeCount,
-      total
-    );
-    const totalSubtitleOverheadEst = (subtitleTotalsExtrap && subtitleTotalsExtrap[144]) || 0;
-
-    _broadcast(playlistId, tabId, {
-      completed,
-      total: probeCount,
-      skipped,
-
-      videoTotals: videoTotalsExtrap,
-      subtitleTotals: subtitleTotalsExtrap,
-      audioTotals: audioTotalsExtrap,
-
-      subtitleInfo: {
-        hasSubtitles: subtitleLanguages.size > 0,
-        languages: Array.from(subtitleLanguages.values()),
-        subOverheadBytes: totalSubtitleOverheadEst
-      },
-
-      totalDuration: totalDuration.value,
-      done: true
-    });
+    reportProgress(true);
   });
 
   return { cancel };
 }
 
-/** Linear extrapolation: if we probed `completed` of `probeCount` but there
- *  are `total` entries, scale up the totals proportionally. */
-function _extrapolate(totals, completed, probeCount, total) {
-  if (completed === 0 || probeCount >= total) return { ...totals };
-  const scale = total / completed;
-  return Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, Math.round(v * scale)]));
+function _prioritizeSpread(entries) {
+  const sampleCount = Math.min(20, entries.length);
+  if (sampleCount < 2) return entries.slice();
+  const sampleIndexes = new Set(
+    Array.from({ length: sampleCount }, (_, index) =>
+      Math.floor(index * (entries.length - 1) / (sampleCount - 1))
+    )
+  );
+  return [
+    ...Array.from(sampleIndexes, index => entries[index]),
+    ...entries.filter((_, index) => !sampleIndexes.has(index))
+  ];
 }
 
 function _broadcast(playlistId, tabId, data) {
   broadcastPlaylistProgress(playlistId, tabId, data);
 }
 
-async function _probeVideo(url, cookieFile) {
+async function _probeVideo(url, cookieFile, signal) {
   const ytdlp = getYtDlpBin();
   const cookies = cookieFile ? ['--cookies', cookieFile] : [];
   const args = [
@@ -282,7 +224,11 @@ async function _probeVideo(url, cookieFile) {
   ];
   let stdout;
   try {
-    ({ stdout } = await execFileAsync(ytdlp, args, { timeout: EXEC_TIMEOUT, maxBuffer: EXEC_BUFFER }));
+    ({ stdout } = await execFileAsync(ytdlp, args, {
+      timeout: EXEC_TIMEOUT,
+      maxBuffer: EXEC_BUFFER,
+      signal
+    }));
   } catch (e) {
     if (e.stdout?.trim()) { stdout = e.stdout; }
     else return null; // unavailable — skip silently

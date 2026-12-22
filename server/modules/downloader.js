@@ -41,9 +41,6 @@ function getFfmpegBin()   {
       'ffmpeg.exe' // fallback to PATH
     ];
 
-    const fs = require('fs');
-    const path = require('path');
-
     for (const testPath of possiblePaths) {
       if (!testPath) continue; // skip empty strings
 
@@ -421,6 +418,16 @@ function spawnProcess(bin, args, downloadId, item, parseLine) {
       }
     };
 
+    const reportProgress = line => {
+      if (typeof parseLine !== 'function') return;
+      const progress = parseLine(line.trim());
+      if (!progress || !downloadId || progress.percent <= lastPct) return;
+
+      lastPct = progress.percent;
+      broadcastProgress(downloadId, progress);
+      if (item) item.progress = progress;
+    };
+
     const onLine = (line) => {
       const trimmed = line.trim();
 
@@ -440,16 +447,28 @@ function spawnProcess(bin, args, downloadId, item, parseLine) {
         return;
       }
 
-      const playlistDoneMatch = trimmed.match(/^__GRABIT_PLAYLIST_DONE__(\d+)$/);
-      if (playlistDoneMatch && item?.options && typeof item.options.playlistTotal === 'number') {
-        item.options.playlistDownloaded = Math.min(
-          item.options.playlistTotal,
-          (item.options.playlistDownloaded || 0) + 1
-        );
+      const playlistDoneMatch = trimmed.match(/^__GRABIT_PLAYLIST_DONE__(\d+)(?:\/([^/]+))?$/i);
+      if (playlistDoneMatch && item?.options) {
+        const reportedTotal = Number(playlistDoneMatch[2]);
+        const currentTotal = Number(item.options.playlistTotal);
+        const hasCurrentTotal = Number.isFinite(currentTotal) && currentTotal > 0;
+        if (!hasCurrentTotal && Number.isFinite(reportedTotal) && reportedTotal > 0) {
+          item.options.playlistTotal = reportedTotal;
+        }
+        const playlistTotal = Number(item.options.playlistTotal);
+        const hasPlaylistTotal = Number.isFinite(playlistTotal) && playlistTotal > 0;
+        item.options.playlistDownloaded =
+          (Number(item.options.playlistDownloaded) || 0) + 1;
+        if (hasPlaylistTotal) {
+          item.options.playlistDownloaded = Math.min(
+            item.options.playlistDownloaded,
+            playlistTotal
+          );
+        }
         item.progress = { ...item.progress, percent: 100 };
         broadcastProgress(downloadId, item.progress, {
           playlistDownloaded: item.options.playlistDownloaded,
-          playlistTotal: item.options.playlistTotal,
+          playlistTotal: hasPlaylistTotal ? playlistTotal : null,
           playlistName: item.options.playlistName || item.title
         }, true);
         return;
@@ -584,21 +603,7 @@ function spawnProcess(bin, args, downloadId, item, parseLine) {
       // ─────────────────────────────────────────────
       // Progress
       // ─────────────────────────────────────────────
-      if (typeof parseLine === 'function') {
-        const prog = parseLine(trimmed);
-
-        if (prog && downloadId) {
-          if (prog.percent > lastPct) {
-            lastPct = prog.percent;
-
-            broadcastProgress(downloadId, prog);
-
-            if (item) {
-              item.progress = prog;
-            }
-          }
-        }
-      }
+      reportProgress(trimmed);
     };
 
     let outBuf = '';
@@ -637,6 +642,7 @@ function spawnProcess(bin, args, downloadId, item, parseLine) {
         const trimmed = line.trim();
 
         if (!trimmed || isFFmpeg) return;
+        if (isYtDlp) reportProgress(trimmed);
 
         const isError = /error|failed|unable|forbidden|403/i.test(
           trimmed
@@ -861,33 +867,47 @@ function runYtDlp(args, downloadId, item) {
   return spawnProcess(getYtDlpBin(), args, downloadId, item, parseYtDlpLine);
 }
 
-function runGalleryDl(args, downloadId, item, outputDir = null) {
+function formatGalleryDlFailure(stderr, code) {
+  const output = String(stderr || '').trim();
+  if (/AttributeError:\s*module ['"]urllib3\.connection['"] has no attribute ['"]create_urllib3_context['"]/i.test(output)) {
+    return 'gallery-dl is incompatible with the installed urllib3 version. Upgrade gallery-dl and urllib3 in the same Python environment used by gallery-dl, then retry.';
+  }
+
+  const detail = output.split(/\r?\n/).filter(Boolean).slice(-8).join('\n');
+  return detail
+    ? `gallery-dl exited with code ${code}: ${detail}`
+    : `gallery-dl exited with code ${code} without an error message.`;
+}
+
+function isGalleryDlFailureFatal(code, fileCount, output) {
+  const details = String(output || '');
+  const hasExplicitError = /traceback|exception|\berror\b|failed/i.test(details);
+  return code === 2 || (code !== 0 && (
+    /AttributeError:\s*module ['"]urllib3\.connection['"] has no attribute ['"]create_urllib3_context['"]/i.test(details) ||
+    (fileCount === 0 && hasExplicitError)
+  ));
+}
+
+function runGalleryDl(args, downloadId, item) {
   const FN  = 'runGalleryDl';
   const bin = getGalleryDlBin();
 
-  // Log the exact command — this was previously invisible in the logs
-  // log.cmd(FN, bin, args);
-  // log.download(FN, 'started', { downloadId, title: item?.title?.slice(0, 80) });
-  ///////////////////////////////////////////////////////////////////////////////////////
-      const isFFmpeg = path.basename(bin).toLowerCase().startsWith('ffmpeg');
-      if (!isFFmpeg) {
   log.cmd(FN, bin, args);
   log.download(FN, 'started', {
     downloadId,
     bin: path.basename(bin),
-    title: item?.title?.slice(0,80)
+    title: item?.title?.slice(0, 80)
   });
-}
-
-  //////////////////////////////////////////////////////////////////////////////////////////
 
   return new Promise((resolve, reject) => {
-    const proc = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const proc = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
     if (item) { item.proc = proc; item.tempFiles = item.tempFiles || []; }
 
     let stdout = '', stderr = '', fileCount = 0;
     const files = [];
-    const { broadcastProgress: bp } = require('./websocket');
 
     const trackLine = (line) => {
       if (item?.cancelled) { try { proc.kill('SIGTERM'); } catch {} return; }
@@ -901,7 +921,7 @@ function runGalleryDl(args, downloadId, item, outputDir = null) {
           if (item && !item.tempFiles.includes(t)) item.tempFiles.push(t);
           fileCount++;
           log.ok(FN, `File downloaded: ${path.basename(t)}`, { downloadId, fileCount, path: t });
-          if (downloadId) bp(downloadId, { percent: Math.min(fileCount * 15, 90), speed: null, eta: null });
+          if (downloadId) broadcastProgress(downloadId, { percent: Math.min(fileCount * 15, 90), speed: null, eta: null });
         }
       }
       // Log errors/warnings from gallery-dl stdout
@@ -928,6 +948,7 @@ function runGalleryDl(args, downloadId, item, outputDir = null) {
 
     proc.on('close', code => {
       if (item) item.proc = null;
+      if (outBuf.trim()) trackLine(outBuf);
       if (item?.cancelled) {
         log.warn(FN, 'Cancelled by user', { downloadId });
         return reject(new Error('Cancelled'));
@@ -936,18 +957,21 @@ function runGalleryDl(args, downloadId, item, outputDir = null) {
       // Log raw output for debugging
       log.out(FN, stdout, stderr, code);
 
-      // gallery-dl exit codes:
-      //   0 = all files downloaded successfully
-      //   1 = partial success (some files skipped / already exist / minor errors)
-      //   2 = fatal error (authentication, network, not found)
-      //
-      // Treat exit 1 as success — it means "some files were skipped because they
-      // already exist in the output directory", which is the normal behaviour on
-      // repeat downloads of the same carousel.
-      if (code === 2) {
-        const msg = stderr.trim().split('\n').slice(-5).join('\n');
-        log.error(FN, `gallery-dl fatal exit (code 2)`, { downloadId, stderr: msg.slice(0, 1000) });
-        return reject(new Error(`gallery-dl failed: ${msg}`));
+      const failureMessage = formatGalleryDlFailure(stderr || stdout, code);
+      if (isGalleryDlFailureFatal(code, files.length, stderr || stdout)) {
+        log.error(FN, 'gallery-dl failed', {
+          downloadId,
+          exitCode: code,
+          stderr: String(stderr || '').trim().slice(-3000)
+        });
+        return reject(new Error(failureMessage));
+      }
+      if (code !== 0) {
+        log.warn(FN, 'gallery-dl reported partial errors after downloading files', {
+          downloadId,
+          exitCode: code,
+          fileCount: files.length
+        });
       }
       // If gallery-dl didn't download anything new, don't scan the entire folder.
       if (files.length === 0) {
@@ -957,7 +981,7 @@ function runGalleryDl(args, downloadId, item, outputDir = null) {
         });
       }
 
-      if (downloadId) bp(downloadId, { percent: 100, speed: null, eta: null });
+      if (downloadId) broadcastProgress(downloadId, { percent: 100, speed: null, eta: null });
       log.download(FN, 'complete', { downloadId, exitCode: code, fileCount: files.length, files: files.map(f => path.basename(f)) });
       resolve({ success: true, file: files[files.length - 1] || null, files, stderr });
     });
@@ -1695,7 +1719,7 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       '--convert-thumbnails', 'jpg',
       '--embed-thumbnail', '--add-metadata',
       '--output', path.join(folder, '%(playlist_index)s - %(title)s.%(ext)s'),
-      '--print', 'after_move:__GRABIT_PLAYLIST_DONE__%(playlist_index)s',
+      '--print', 'after_move:__GRABIT_PLAYLIST_DONE__%(playlist_index)s/%(n_entries)s',
       '--continue', '--yes-playlist', '--match-filter', matchFilter,
       '--progress', '--newline', '--no-warnings', '--ignore-errors', url
     ];
@@ -1719,7 +1743,7 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       '--embed-thumbnail',
       '--add-metadata',
       '--output', path.join(folder, '%(playlist_index)s - %(title)s [%(id)s].%(ext)s'),
-      '--print', 'after_move:__GRABIT_PLAYLIST_DONE__%(playlist_index)s',
+      '--print', 'after_move:__GRABIT_PLAYLIST_DONE__%(playlist_index)s/%(n_entries)s',
       '--continue', '--yes-playlist', '--match-filter', matchFilter,
       '--progress', '--newline', '--no-warnings', '--ignore-errors', url
     ];
@@ -1968,66 +1992,8 @@ async function downloadInstagramPhoto(url, options = {}, downloadId, item) {
     ...getCookiesArgs('gallery-dl'),
     url
   ];
-  log.cmd('downloadInstagramPhoto', bin, args);
   try {
-    const result = await runGalleryDl(args, downloadId, item, folder);
-    // Convert any WebP images to JPG and rename files
-    // if (Array.isArray(result.files) && result.files.length) {
-    //   const processed = await Promise.all(
-    //     result.files.map(async (filePath, index) => {
-    //       const ext = path.extname(filePath).toLowerCase();
-    //       const dir = path.dirname(filePath);
-
-    //       // Convert WebP to JPG if needed
-    //       let processedPath = filePath;
-    //       if (ext === '.webp') {
-    //         processedPath = await convertWebpToJpg(filePath, item, downloadId);
-    //         // Update extension after conversion
-    //         if (processedPath !== filePath) {
-    //           const newExt = path.extname(processedPath).toLowerCase();
-    //           // Update tempFiles tracking if we changed extensions
-    //           if (item && item.tempFiles) {
-    //             const oldIndex = item.tempFiles.indexOf(filePath);
-    //             if (oldIndex > -1) {
-    //               item.tempFiles.splice(oldIndex, 1);
-    //             }
-    //             item.tempFiles.push(processedPath);
-    //           }
-    //         }
-
-    //         // Rename file to use mediaId
-    //       const newName = `${mediaId}_${String(index + 1).padStart(2, '0')}${path.extname(processedPath)}`;
-    //       const newPath = path.join(dir, newName);
-    //       try {
-    //         // Check if target file already exists to prevent overwriting
-    //         if (fs.existsSync(newPath)) {
-    //           fs.unlinkSync(newPath);
-    //         }
-    //         fs.renameSync(processedPath, newPath);
-
-    //         // Update tempFiles tracking
-    //         if (item && item.tempFiles) {
-    //           const oldIndex = item.tempFiles.indexOf(processedPath);
-    //           if (oldIndex > -1) {
-    //             item.tempFiles.splice(oldIndex, 1);
-    //           }
-    //           item.tempFiles.push(newPath);
-    //         }
-
-    //         return newPath;
-    //       } catch (renameErr) {
-    //         log.warn('downloadInstagramPhoto', `Failed to rename ${processedPath} to ${newPath}`, { error: renameErr.message });
-    //         // If rename fails, return the processed path (converted WebP or original)
-    //         return processedPath;
-    //       }
-    //     })
-    //   );
-
-    //   result.files = processed;
-    //   result.file = result.files[result.files.length - 1] || null;
-    // }
-
-    ///////////////////////////////////////
+    const result = await runGalleryDl(args, downloadId, item);
   if (Array.isArray(result.files) && result.files.length) {
   let filePath = result.files[0];
 
@@ -2071,7 +2037,6 @@ async function downloadInstagramPhoto(url, options = {}, downloadId, item) {
     result.file = filePath;
   }
 }
-    ///////////////////////////////////////
     return result;
   } catch (err) {
     log.error('downloadInstagramPhoto', `gallery-dl failed for photo ${url}`, {
@@ -2105,7 +2070,7 @@ async function downloadInstagramSlide(url, slideObj, options = {}, downloadId, i
     url
   ];
 
-  const result = await runGalleryDl(gdArgs, downloadId, item, folder);
+  const result = await runGalleryDl(gdArgs, downloadId, item);
   // Rename file to use our extracted mediaId and slide number
   const videoFile = result.files?.[0];
   if (videoFile) {
@@ -2175,6 +2140,7 @@ async function downloadInstagramSlideAudio(url, slideObj, options = {}, download
   const videoExt = path.extname(videoFile);
   const desiredVideoName = `${mediaId}_${String(slideNum).padStart(2, '0')}${videoExt}`;
   const desiredVideoPath = path.join(tmpDir, desiredVideoName);
+  const downloadedVideoPath = videoFile;
   try {
     // Check if target file already exists to prevent overwriting
     if (fs.existsSync(desiredVideoPath)) {
@@ -2183,13 +2149,14 @@ async function downloadInstagramSlideAudio(url, slideObj, options = {}, download
     }
     fs.renameSync(videoFile, desiredVideoPath);
     videoFile = desiredVideoPath;
-    // Track the renamed file in tempFiles if we’re tracking the original
     if (item && item.tempFiles) {
-      const index = item.tempFiles.indexOf(videoFile);
+      const index = item.tempFiles.indexOf(downloadedVideoPath);
       if (index > -1) {
         item.tempFiles.splice(index, 1);
       }
-      item.tempFiles.push(desiredVideoPath);
+      if (!item.tempFiles.includes(desiredVideoPath)) {
+        item.tempFiles.push(desiredVideoPath);
+      }
     }
   } catch (renameErr) {
     // If rename fails, keep original file but warn
@@ -2256,10 +2223,9 @@ async function downloadInstagramCarouselAll(url, options = {}, downloadId, item)
     ...getCookiesArgs('gallery-dl'),
     url
   ];
-  log.cmd('downloadInstagramCarouselAll', bin, args);
   let result;
   try {
-    result = await runGalleryDl(args, downloadId, item, carouselDir);
+    result = await runGalleryDl(args, downloadId, item);
   } catch (err) {
     log.error('downloadInstagramCarouselAll', `gallery-dl failed for carousel ${url}`, {
       errorMsg: err.message,
@@ -2371,10 +2337,9 @@ async function downloadInstagramCarouselFiltered(url, slideIndices, options = {}
     ...getCookiesArgs('gallery-dl'),
     url
   ];
-  log.cmd('downloadInstagramCarouselFiltered', bin, args);
   let result;
   try {
-    result = await runGalleryDl(args, downloadId, item, carouselDir);
+    result = await runGalleryDl(args, downloadId, item);
   } catch (err) {
     log.error('downloadInstagramCarouselFiltered', `gallery-dl failed for carousel ${url}`, {
       errorMsg: err.message,
@@ -2516,12 +2481,10 @@ async function verifyFile(filePath) {
 }
 
 /**
- * downloadStream — Download HLS (m3u8), DASH (mpd), and direct media URLs.
+ * downloadStream — Download HLS, DASH, HDS, Smooth Streaming, and direct media.
  *
- * yt-dlp handles HLS and DASH natively via its generic extractor, so we
- * just pass the URL directly. For format selection:
- *   - HLS/DASH: "best[ext=mp4]/best" picks highest quality and re-muxes to MP4
- *   - Direct MP4/WebM: downloaded as-is with no re-encode
+ * yt-dlp handles these supported protocols through its generic extractor.
+ * Format selection prefers separate video/audio streams and falls back to one file.
  *
  * The `quality` option accepts a height (e.g. "720") to cap resolution.
  */
@@ -2535,12 +2498,7 @@ async function downloadStream(url, options = {}, downloadId, item) {
 
   const type = (options.streamType || '').toUpperCase();
 
-  // For HLS and DASH, yt-dlp can download and merge directly.
-  // For direct files (MP4/WebM/MKV/MOV) just download without yt-dlp overhead.
-  if (['MP4', 'WEBM', 'MKV', 'MOV', 'AVI', 'FLV', 'OGG', 'TS'].includes(type) && !options.forceYtDlp) {
-    // Attempt direct download via yt-dlp generic extractor (handles auth/redirects)
-  }
-
+  // yt-dlp supports direct media and adaptive manifests through its generic extractor.
   const qualityCap = parseInt(options.quality, 10) || 0;
   const formatStr  = qualityCap
     ? `bestvideo[height<=${qualityCap}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${qualityCap}]+bestaudio/best[height<=${qualityCap}]/best`
@@ -2586,5 +2544,7 @@ module.exports = {
   downloadInstagramSlideAudio,
   downloadGeneric,
   downloadStream,
-  verifyFile
+  verifyFile,
+  formatGalleryDlFailure,
+  isGalleryDlFailureFatal
 };
