@@ -1,10 +1,10 @@
 # GrabIt
 
-GrabIt is a free, local-first Chrome extension and companion download server. The
-extension detects media and offers browser-managed downloads or server-backed
-downloads through `yt-dlp` and optional tools. The server listens only on
-`127.0.0.1`; it does not upload browsing history or downloads to a GrabIt
-service.
+GrabIt is a free, local-first Chromium extension and companion download server.
+The extension detects media and offers browser-managed downloads or
+server-backed downloads through `yt-dlp` and optional tools. The server listens
+only on `127.0.0.1`; it does not upload browsing history or downloads to a
+GrabIt service.
 
 Use GrabIt only for content you are authorized to download, and follow the
 website's terms, copyright rules, and applicable law. GrabIt does not promise
@@ -14,31 +14,58 @@ that every website or media format will work.
 
 | Component | Current support |
 |---|---|
-| Browser | Chrome desktop, Manifest V3 |
+| Browser | Chrome, Brave, and Microsoft Edge desktop (Chromium, Manifest V3) |
 | Native host installers | Windows, macOS, and Linux; x64 and arm64 host builds |
 | Server runtime | Node.js 22 or newer |
 | Browser-managed stream worker | Runs in the extension; does not need the local server for its supported flows |
 
-Chrome is the first native-host target. Edge, Firefox, Opera, and minimum browser
-versions are not certified by the current installer. Do not rely on the
-previously advertised cross-browser compatibility until those targets have
-separate manifests, installers, and CI coverage.
+The installer registers the native host for Chrome, Brave, and Microsoft Edge.
+Chrome is the primary tested browser; Brave and Edge use the same unpacked
+extension and Native Messaging setup, but are not yet covered by automated
+browser tests. Firefox, Safari, Opera, and other browsers are not currently
+supported.
 
 ## Install
 
-### 1. Install prerequisites
+### Install in Chrome, Brave, or Microsoft Edge
 
-- Windows users: download and extract `GrabIt-win-x64.zip` from GitHub Releases,
-  then run `GrabItSetup.exe`. It installs the local host and server, offers to
-  install missing tools with winget, copies the extension to
-  `%LOCALAPPDATA%\GrabIt\extension`, and opens Chrome's extensions page when
-  needed. Load that folder as an unpacked extension; the installer derives its
-  fixed Chrome ID automatically. If you already loaded an older GrabIt copy,
-  remove that unpacked entry once before loading this folder.
-- Running the standalone `GrabItSetup.exe` from a release downloads the
-  matching Windows source bundle first. Internet access is required.
-- For development from a source checkout, install Node.js 22+ and load
-  `extension/` as an unpacked extension from `chrome://extensions`.
+1. Download and extract the release ZIP for your operating system and CPU
+   architecture. Keep the extracted folder in a location you will not move.
+2. Install the local host:
+   - **Windows x64:** run `GrabItSetup.exe`. It installs the server, registers
+     the host for Chrome, Brave, and Edge, and offers to install missing tools
+     with winget. If you download the standalone EXE, it downloads and verifies
+     the matching release ZIP; internet access is required.
+   - **Windows ARM64:** run `install-windows.bat` from the extracted ZIP.
+   - **macOS or Linux:** open a terminal in the extracted folder and run
+     `bash scripts/install-unix.sh`.
+   The host installer derives the extension ID automatically; you do not need
+   to copy or paste it. Restart any browser that was already open.
+3. Open the extensions page for the browser you want to use:
+
+   | Browser | Extensions page |
+   |---|---|
+   | Chrome | `chrome://extensions` |
+   | Brave | `brave://extensions` |
+   | Microsoft Edge | `edge://extensions` |
+
+4. Turn on **Developer mode**, choose **Load unpacked**, and select the
+   `extension` folder:
+   - Windows: `%LOCALAPPDATA%\GrabIt\extension`
+   - macOS/Linux: `extension` inside the release folder you extracted
+5. Pin GrabIt to the toolbar, open a page with media, and click the GrabIt
+   button. The hidden local server starts only when the extension popup asks
+   for it. If you previously loaded an older unpacked GrabIt copy, remove that
+   entry once before loading this folder.
+
+The browser may show a warning because GrabIt is loaded unpacked. This is
+expected for this installation method; keep Developer mode enabled so the
+extension remains available. Do not load the extension from a temporary
+Downloads folder that you plan to clean up.
+
+For development from a source checkout, install Node.js 22+, build or obtain
+the native host for your OS/architecture, and run the matching installer script
+before loading `extension/` as unpacked.
 
 The installers do not silently install system packages or execute downloaded
 third-party binaries. Choose an installation source you trust:
@@ -53,8 +80,8 @@ third-party binaries. Choose an installation source you trust:
 The Windows installer uses exact winget package IDs, asks before installing,
 and verifies that required commands are available afterward. Review package
 publisher information with `winget show --id <package-id> --exact` if you want
-to inspect a package before accepting. Restart Chrome after installing tools
-so the native host receives the updated `PATH`.
+to inspect a package before accepting. Restart the browser after installing
+tools so the native host receives the updated `PATH`.
 
 ### Build the Native Messaging host from source
 
@@ -79,13 +106,14 @@ the Windows setup executable to GitHub Releases. If using the Windows
 Windows host with the command above; the release `GrabItSetup.exe` handles this
 automatically from its bundle.
 
-### Register the host manually
+### Run the installer from a source checkout
 
-The installer copies the server files, installs locked npm dependencies,
-registers Chrome's Native Messaging host for the current user, and binds it to
-the fixed extension ID derived from the public key in `extension/manifest.json`.
-No ID prompt is needed. Host registration is per-user; winget may request
-elevation for a tool package depending on its installer.
+The installer copies the server files, installs locked npm dependencies, and
+registers GrabIt's Native Messaging host for Chrome, Brave, and Edge for the
+current user. Each registration uses the fixed extension ID derived from the
+public key in `extension/manifest.json`; no ID prompt is needed. Host
+registration is per-user; winget may request elevation for a tool package
+depending on its installer.
 
 Windows:
 
@@ -93,16 +121,17 @@ Windows:
 install-windows.bat
 ```
 
-macOS or Linux (run from the repository root):
+macOS or Linux (run from the extracted release folder or repository root):
 
 ```bash
 bash scripts/install-unix.sh
 ```
 
-Restart Chrome after registering the host. When the extension popup opens, the
-hidden `GrabitServer` host starts the local server. It shuts down after its
-download queue has no queued, retrying, or active jobs, HTTP requests, or
-playlist enrichment work for 15 seconds. Queue state is persisted so
+After running the installer, follow the browser-specific steps above to load
+the unpacked extension. When its popup opens, the hidden `GrabitServer` host
+starts the local server. It shuts down after its download queue has no queued,
+retrying, or active jobs, HTTP requests, or playlist enrichment work for 15
+seconds. Queue state is persisted so
 interrupted server downloads can be recovered when the server starts again.
 The installed host starts only after the extension popup requests it; it is not
 registered as a login startup task or system service.
@@ -111,9 +140,9 @@ Downloads default to folders under `%USERPROFILE%\Downloads\GrabIt`. Change a
 folder in the popup's **Settings** tab under YouTube, Instagram, or Web; the
 extension saves each change automatically for server-backed downloads. These
 choices persist in `%LOCALAPPDATA%\GrabIt\server\data\settings.json` across
-Chrome and server restarts and installer updates. Resetting settings restores
-the defaults. Browser-managed stream downloads are saved by Chrome under its
-default `Downloads\Streams` folder.
+browser and server restarts and installer updates. Resetting settings restores
+the defaults. Browser-managed stream downloads are saved by your browser under
+its default `Downloads\Streams` folder.
 
 The uninstall scripts unregister the host and preserve application files,
 settings, history, cookies, and logs. Use `scripts/uninstall-windows.ps1` on
@@ -147,7 +176,7 @@ application install directory for an installed host:
 | `server-token` | Per-install token used to authenticate extension requests |
 
 Treat cookies, tokens, logs, and history as private. Do not attach them to public
-bug reports. The server binds to loopback, checks the Chrome extension origin,
+bug reports. The server binds to loopback, checks the browser extension origin,
 and requires the per-install token for HTTP and WebSocket requests. This is a
 local application boundary, not a substitute for keeping the computer and its
 user account secure.
@@ -207,7 +236,7 @@ checksums, but are not currently code-signed.
 
 ## Contributing and support
 
-Please include the GrabIt version, Chrome version, OS/architecture, steps to
+Please include the GrabIt version, browser/version, OS/architecture, steps to
 reproduce, and relevant sanitized logs when reporting a bug. Do not include
 cookies, authorization tokens, or private download URLs. Security issues should
 be reported privately as described in [SECURITY.md](SECURITY.md).

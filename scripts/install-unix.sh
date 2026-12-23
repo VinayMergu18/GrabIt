@@ -5,10 +5,38 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 os_name="$(uname -s)"
 architecture="$(uname -m)"
 case "$os_name-$architecture" in
-  Linux-x86_64) rid="linux-x64"; manifest_dir="$HOME/.config/google-chrome/NativeMessagingHosts" ;;
-  Linux-aarch64|Linux-arm64) rid="linux-arm64"; manifest_dir="$HOME/.config/google-chrome/NativeMessagingHosts" ;;
-  Darwin-x86_64) rid="osx-x64"; manifest_dir="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts" ;;
-  Darwin-arm64) rid="osx-arm64"; manifest_dir="$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts" ;;
+  Linux-x86_64)
+    rid="linux-x64"
+    manifest_dirs=(
+      "$HOME/.config/google-chrome/NativeMessagingHosts"
+      "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+      "$HOME/.config/microsoft-edge/NativeMessagingHosts"
+    )
+    ;;
+  Linux-aarch64|Linux-arm64)
+    rid="linux-arm64"
+    manifest_dirs=(
+      "$HOME/.config/google-chrome/NativeMessagingHosts"
+      "$HOME/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+      "$HOME/.config/microsoft-edge/NativeMessagingHosts"
+    )
+    ;;
+  Darwin-x86_64)
+    rid="osx-x64"
+    manifest_dirs=(
+      "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+      "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+      "$HOME/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
+    )
+    ;;
+  Darwin-arm64)
+    rid="osx-arm64"
+    manifest_dirs=(
+      "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+      "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts"
+      "$HOME/Library/Application Support/Microsoft Edge/NativeMessagingHosts"
+    )
+    ;;
   *) echo "Unsupported OS/architecture: $os_name-$architecture" >&2; exit 1 ;;
 esac
 
@@ -71,7 +99,7 @@ if [[ ! -x "$host_source" ]]; then
 fi
 
 install_root="$HOME/.local/share/GrabIt"
-mkdir -p "$install_root/server" "$install_root/logs" "$manifest_dir"
+mkdir -p "$install_root/server" "$install_root/logs" "${manifest_dirs[@]}"
 install -m 755 "$host_source" "$install_root/GrabitServer"
 install -m 644 "$repo_root/server/index.js" "$repo_root/server/package.json" "$repo_root/server/package-lock.json" "$install_root/server/"
 cp -R "$repo_root/server/modules" "$install_root/server/"
@@ -79,8 +107,10 @@ cp -R "$repo_root/server/modules" "$install_root/server/"
 printf '%s' "$extension_id" > "$install_root/extension-id.txt"
 
 node -e 'const fs = require("node:fs"); const path = require("node:path"); const [root, id] = process.argv.slice(1); fs.writeFileSync(path.join(root, "com.grabit.native.json"), JSON.stringify({ name: "com.grabit.native", description: "Starts and manages the GrabIt local download server", path: path.join(root, "GrabitServer"), type: "stdio", allowed_origins: [`chrome-extension://${id}/`] }, null, 2));' "$install_root" "$extension_id"
-install -m 644 "$install_root/com.grabit.native.json" "$manifest_dir/com.grabit.native.json"
-echo "GrabIt host installed for Chrome ($rid). Restart Chrome to activate it."
+for manifest_dir in "${manifest_dirs[@]}"; do
+  install -m 644 "$install_root/com.grabit.native.json" "$manifest_dir/com.grabit.native.json"
+done
+echo "GrabIt host registered for Chrome, Brave, and Edge ($rid). Restart your browser to activate it."
 echo "Application files: $install_root"
 for tool in yt-dlp gallery-dl ffmpeg; do
   if command -v "$tool" >/dev/null 2>&1; then

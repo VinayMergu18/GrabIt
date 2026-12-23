@@ -129,17 +129,23 @@ $hostManifest = @{
 } | ConvertTo-Json -Depth 3
 $manifestPath = Join-Path $installRoot 'com.grabit.native.json'
 [System.IO.File]::WriteAllText($manifestPath, $hostManifest, [System.Text.UTF8Encoding]::new($false))
-$registryPath = 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.grabit.native'
-New-Item -Path $registryPath -Force | Out-Null
-Set-Item -Path $registryPath -Value $manifestPath
+$nativeMessagingRoots = @(
+  'HKCU:\Software\Google\Chrome\NativeMessagingHosts',
+  'HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts',
+  'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts'
+)
+foreach ($root in $nativeMessagingRoots) {
+  $registryPath = Join-Path $root 'com.grabit.native'
+  New-Item -Path $registryPath -Force | Out-Null
+  Set-Item -Path $registryPath -Value $manifestPath
+}
 
-Write-Host "GrabIt host installed for Chrome ($rid). Restart Chrome to activate it."
+Write-Host "GrabIt host registered for Chrome, Brave, and Edge ($rid). Restart your browser to activate it."
 Write-Host "Application files: $installRoot"
 if ($previousExtensionId -ne $extensionId) {
   if ($previousExtensionId) { Write-Host 'Remove any previously loaded GrabIt unpacked extension first; its ID may differ.' }
-  Write-Host "Load the unpacked extension from $extensionRoot in Chrome."
-  $chrome = Get-Command chrome.exe -ErrorAction SilentlyContinue
-  if ($chrome) { Start-Process $chrome.Source 'chrome://extensions' }
+  Write-Host "In your browser, open its extensions page and load this unpacked folder: $extensionRoot"
+  Write-Host 'Chrome: chrome://extensions | Brave: brave://extensions | Edge: edge://extensions'
 }
 foreach ($tool in @('yt-dlp', 'ffmpeg', 'gallery-dl')) {
   if (Get-Command $tool -ErrorAction SilentlyContinue) { Write-Host "[OK] $tool detected." }
