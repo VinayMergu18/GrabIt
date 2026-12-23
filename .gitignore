@@ -1,7 +1,61 @@
 # Log files
 logs/grabit-errors.log
 logs/grabit.log
+logs/*.log.*
 
 # Session and history data
 server/data/cookies.txt
 server/data/history.json
+server/data/settings.json
+server/data/queue.json
+server/data/server-token
+server/data/*.tmp
+
+#GrabIt Files
+GrabIt.zip
+GrabItSetup.exe
+dist/
+VDOWN/
+quality_sorting/
+stream_integration/
+extension/scripts/popup/popup.js.backup
+extension/scripts/popup/popup.js.backup2
+server/modules/cookies.js.backup
+server/cache/*
+
+extension/node_modules/
+server/node_modules/
+native-host/bin/
+native-host/obj/
+native-host/publish/
+
+
+#Stable Dates
+23/07/2026v  #Stream Partialy Working, im on it gng. its just me and Ai, 0 Knowledge Me and Invincible Ai.
+
+
+#WorkFlow Files
+VDOWN_WORKFLOW_EXPLANATION.txt
+extension/scripts/content/detectors/obfuscated_meaning.txt
+obfuscated_meaning.txt
+INTEGRATION_SUMMARY.md
+
+
+.vscode/settings.json
+extension/scripts/stream-worker/README.md
+own_sceipot -test.py
+portswigger_sql.py
+tree.py
+PROJECT_STRUCTURE.txt
+READY_FOR_TESTING.md
+SUMMARY.md
+improvements.txt
+STREAM_IMPLEMENTATION_STATUS.md
+STREAM_TAB_COMPLETE.md
+STREAM_TAB_BUG_ANALYSIS.md
+GrabIt.code-workspace
+improvements.txt
+integration_missings.md
+vdown working mechanism new.md
+improvements.txt
+improvements.txt

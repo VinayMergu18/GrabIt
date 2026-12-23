@@ -22,11 +22,65 @@ const log     = require('../logger').child('routes/probe.js');
 const { quickAnalyze, probeYouTube, probeInstagram, probeGeneric, detectPlatform, detectYouTubeType } = require('../detector');
 const { broadcastProbeResult } = require('../websocket');
 const { getCookiesFilePath }   = require('../cookies');
+const playlistStore            = require('../playlist-store');
 
-// Active playlist enrichment handles keyed by playlistId
+// Active playlist enrichment handles keyed by scanId
 const activeEnrichments = new Map();
 
+function _scanId(tabId, playlistId) {
+  return `tab-${tabId}:${playlistId || 'unknown'}`;
+}
+
+function _publicProbeResult(result) {
+  const { entries, ...safe } = result;
+  if (Array.isArray(entries)) {
+    safe.entries = entries.map((entry, index) => ({
+      position: index + 1,
+      id: entry.id,
+      title: entry.title || `Video ${index + 1}`,
+      thumbnail: entry.thumbnail || entry.thumbnails?.at(-1)?.url || null,
+      duration: entry.duration || 0
+    }));
+  }
+  return safe;
+}
+
+function _startEnrichment(playlistResult, tabId, scanId) {
+  if (!playlistResult.entries?.length || !playlistResult.enriching) return;
+  if (!scanId) return;
+
+  // Cancel any stale enrichment for the same tab+playlist scan
+  if (activeEnrichments.has(scanId)) return;
+
+  const { startPlaylistEnrichment } = require('../playlist-worker');
+  const cookieFile = getCookiesFilePath?.() || null;
+
+  // const handle = startPlaylistEnrichment(scanId, playlistResult.playlistId, tabId, playlistResult.entries, cookieFile);
+  const handle = startPlaylistEnrichment(
+    playlistResult.playlistId,
+    tabId,
+    playlistResult.entries,
+    cookieFile,
+    scanId,
+    progress => {
+      if (!progress.done) return;
+      playlistStore.patch(scanId, {
+        ...progress,
+        scanStatus: 'complete',
+        enriching: false
+      });
+      activeEnrichments.delete(scanId);
+    }
+  );
+  activeEnrichments.set(scanId, handle);
+
+  // Auto-cleanup after 30 minutes regardless of whether the scan completes
+  setTimeout(() => { activeEnrichments.delete(scanId); }, 30 * 60 * 1000);
+}
+
 // Stage 1: Instant URL analysis
+router.hasActiveEnrichment = () => activeEnrichments.size > 0;
+
 router.get('/quick', (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'url required' });
@@ -44,6 +98,7 @@ router.get('/quick', (req, res) => {
 // Stage 2: Deep probe + background playlist enrichment
 router.post('/deep', async (req, res) => {
   const { url, tabId } = req.body;
+  const sizeMode = ['Q', 'A', 'N'].includes(req.body.sizeMode) ? req.body.sizeMode : 'Q';
   if (!url) return res.status(400).json({ error: 'url required' });
 
   const platform = detectPlatform(url);
@@ -53,7 +108,7 @@ router.post('/deep', async (req, res) => {
     let result;
     const t0 = Date.now();
 
-    if (platform === 'youtube')        result = await probeYouTube(url);
+    if (platform === 'youtube')        result = await probeYouTube(url, sizeMode);
     else if (platform === 'instagram') result = await probeInstagram(url, req.body.currentSlide || 0);
     else                               result = await probeGeneric(url);
 
@@ -66,12 +121,49 @@ router.post('/deep', async (req, res) => {
       error: result.error || null
     });
 
-    if (tabId) broadcastProbeResult(tabId, result);
-    if (result.contentType === 'playlist' || result.contentType === 'mix_playlist') {
-      _startEnrichment(result, tabId);
+    if (tabId) broadcastProbeResult(tabId, _publicProbeResult(result));
+    if ((result.contentType === 'playlist' || result.contentType === 'mix_playlist') && sizeMode === 'Q') {
+      const scanId = _scanId(tabId, result.playlistId || result.title || url);
+      let existing = playlistStore.get(scanId);
+
+      if (existing?.scanStatus === 'cancelled') {
+        playlistStore.remove(scanId);
+        existing = null;
+      }
+
+      if (existing) {
+        log.info('POST /deep', 'Returning existing playlist scan state', { scanId, tabId, playlistId: existing.playlistId, scanStatus: existing.scanStatus });
+        if (existing.scanStatus === 'scanning' && !activeEnrichments.has(scanId)) {
+          _startEnrichment(existing, tabId, scanId);
+        }
+        const safeExisting = _publicProbeResult(existing);
+        if (tabId) broadcastProbeResult(tabId, safeExisting);
+        return res.json(safeExisting);
+      }
+
+      const hasEntries = Boolean(result.entries?.length);
+      const scanState = playlistStore.save(scanId, {
+        ...result,
+        scanId,
+        tabId,
+        sizeMode,
+        playlistTitle: result.title,
+        scanStatus: hasEntries ? 'scanning' : 'complete',
+        completed: 0,
+        skipped: 0,
+        total: result.itemCount,
+        totalDuration: 0,
+        done: !hasEntries,
+        lastUpdated: Date.now(),
+        enriching: hasEntries
+      });
+
+      if (hasEntries) _startEnrichment(scanState, tabId, scanId);
+      const safe = _publicProbeResult(scanState);
+      return res.json(safe);
     }
 
-    const { entries: _entries, ...safe } = result;
+    const safe = _publicProbeResult(result);
     res.json(safe);
   } catch (e) {
     log.error('POST /deep', 'Probe threw an exception', {
@@ -84,8 +176,13 @@ router.post('/deep', async (req, res) => {
 
 // Cancel an in-progress playlist enrichment
 router.post('/cancel/:id', (req, res) => {
-  const handle = activeEnrichments.get(req.params.id);
-  if (handle) { handle.cancel(); activeEnrichments.delete(req.params.id); }
+  const scanId = req.params.id;
+  const handle = activeEnrichments.get(scanId);
+  if (handle) {
+    handle.cancel();
+    activeEnrichments.delete(scanId);
+  }
+  playlistStore.patch(scanId, { scanStatus: 'cancelled', done: true, enriching: false });
   res.json({ ok: true });
 });
 
@@ -109,24 +206,5 @@ router.post('/batch', async (req, res) => {
   })));
 });
 
-function _startEnrichment(playlistResult, tabId) {
-  if (!playlistResult.entries?.length || !playlistResult.enriching) return;
-
-  const id = playlistResult.playlistId || playlistResult.title;
-  if (!id) return;
-
-  // Cancel any stale enrichment for the same playlist
-  if (activeEnrichments.has(id)) activeEnrichments.get(id).cancel();
-
-  // Dynamically require to avoid circular deps at module load time
-  const { startPlaylistEnrichment } = require('../playlist-worker');
-  const cookieFile = getCookiesFilePath?.() || null;
-
-  const handle = startPlaylistEnrichment(id, tabId, playlistResult.entries, cookieFile);
-  activeEnrichments.set(id, handle);
-
-  // Auto-cleanup after 30 minutes regardless
-  setTimeout(() => { activeEnrichments.delete(id); }, 30 * 60 * 1000);
-}
 
 module.exports = router;

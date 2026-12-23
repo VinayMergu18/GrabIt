@@ -11,7 +11,8 @@
     "autoRetry": true,
     "sponsorBlock": false,
     "customArgs": "",
-    "cookieSource": "auto"
+    "cookieSource": "auto",
+    "removeSponsorBlock": false
   },
   "instagram": {
     "downloadFolder": "V:\\GrabIt",
@@ -41,6 +42,7 @@
     "timeout": 30
   },
   "app": {
+    "sizeMode": "Q",
     "urlInputMode": false,
     "showVerificationBadge": true,
     "theme": "dark",

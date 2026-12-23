@@ -2,29 +2,226 @@
   "manifest_version": 3,
   "name": "GrabIt",
   "version": "4.0.0",
-  "description": "Download YouTube, Instagram, and any media — fast.",
+  "description": "Download YouTube, Instagram, and any media  — fast.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlilvrt7+WsgwXRY9L8ieKQ3eI1AYEkxDhm1zYEZTc0SUGxAM+RrFFByKCJ/ka9eA631sRUcEx92aVeOUzzmmf83ZUi9I7pxSAEr5BBiYNr6VLjIqDtgLGN62emUe2Trx23pg5fJIz1DeTczVDU80tQJmqcL37CtGRwZyQMAC2b8bbeJQfoSWYtLGqGP8p9lHyy8I9xxI4SjUrAUGcx9chSxzjH5Vpmpa38P2tXk8I3EmnWnLioWbZPMUqyfDTWDydjVRk9TkTf1ZfP8nm0EZdcNJ6FKIPDsCmtQibvOnTijQ7S6mEEtoRlRqdqCsb4LwHRH+K8p58EMzwLPSobuuQQIDAQAB",
   "permissions": [
     "activeTab",
     "storage",
     "notifications",
     "tabs",
     "webRequest",
+    "webNavigation",
     "scripting",
-    "cookies"
+    "cookies",
+    "downloads",
+    "offscreen",
+    "unlimitedStorage",
+    "nativeMessaging"
   ],
   "host_permissions": [
-    "http://127.0.0.1:7272/*",
     "*://*/*"
   ],
   "background": {
-    "service_worker": "scripts/background/sw.js"
+    "service_worker": "scripts/background/sw.js",
+    "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http: https: ws: wss:"
   },
   "content_scripts": [
     {
-      "matches": ["https://www.instagram.com/*", "https://www.youtube.com/*", "https://youtube.com/*", "https://youtu.be/*", "https://music.youtube.com/*"],
-      "js": ["scripts/content/content.js"],
+      "matches": [
+        "https://www.instagram.com/*",
+        "https://www.youtube.com/*",
+        "https://youtube.com/*",
+        "https://youtu.be/*",
+        "https://music.youtube.com/*"
+      ],
+      "js": [
+        "scripts/content/content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*"
+      ],
+      "js": [
+        "scripts/content/detectors/youtube_vdown.js"
+      ],
+      "run_at": "document_end",
+      "all_frames": true,
+      "world": "ISOLATED"
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*"
+      ],
+      "js": [
+        "scripts/content/detectors/youtube_vdown_untrusted.js"
+      ],
+      "run_at": "document_end",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "scripts/content/detectors/generic.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/facebook.js"
+      ],
+      "matches": [
+        "*://*.facebook.com/*",
+        "*://*.instagram.com/*"
+      ],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/facebook_untrusted.js"
+      ],
+      "matches": [
+        "*://*.facebook.com/*",
+        "*://*.instagram.com/*"
+      ],
+      "run_at": "document_end",
+      "world": "MAIN"
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/vimeo.js"
+      ],
+      "matches": [
+        "*://*.vimeo.com/*"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/vimeo_untrusted.js"
+      ],
+      "matches": [
+        "*://*.vimeo.com/*"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/ok.js"
+      ],
+      "matches": [
+        "*://*.ok.ru/*",
+        "*://*.m.ok.ru/*"
+      ],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/vk.js"
+      ],
+      "matches": [
+        "*://*.vk.com/*",
+        "*://*.vk.ru/*",
+        "*://*.vkvideo.ru/*",
+        "*://live.vkvideo.ru/*"
+      ],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": [
+        "scripts/content/detectors/chaturbate.js"
+      ],
+      "matches": [
+        "*://*.chaturbate.com/*",
+        "*://*.chaturbate.eu/*",
+        "*://*.chaturbate.global/*"
+      ],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/canva.js"],
+      "matches": ["*://*.canva.com/*"],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/iq.js"],
+      "matches": ["*://*.iq.com/*"],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/iq_untrusted.js"],
+      "matches": ["*://*.iq.com/*"],
+      "run_at": "document_end",
+      "world": "MAIN"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/twitcasting.js"],
+      "matches": ["*://*.twitcasting.tv/*"],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/bilibili.js"],
+      "matches": ["*://*.bilibili.tv/*", "*://*.bilibili.com/*"],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/bilibili_untrusted.js"],
+      "matches": ["*://*.bilibili.tv/*", "*://*.bilibili.com/*"],
+      "run_at": "document_end",
+      "world": "MAIN"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/taiav.js"],
+      "matches": ["*://*.taiav.com/*"],
+      "run_at": "document_end",
+      "world": "MAIN"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/osmosis.js"],
+      "matches": ["*://*.osmosis.org/*"],
+      "run_at": "document_end",
+      "world": "ISOLATED"
+    },
+    {
+      "all_frames": true,
+      "js": ["scripts/content/detectors/kick.js"],
+      "matches": ["*://*.kick.com/*"],
+      "run_at": "document_end",
+      "world": "ISOLATED"
     }
   ],
   "action": {

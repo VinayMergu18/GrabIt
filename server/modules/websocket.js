@@ -8,21 +8,32 @@
  *   download_complete   → { id, file, ... }
  *   download_error      → { id, error }
  *   probe_result        → { tabId, result }
- *   playlist_progress   → { playlistId, tabId, completed, total, videoTotals, audioTotals, totalDuration, done }
+ *   playlist_progress   → { scanId, playlistId, tabId, completed, total, videoTotals, audioTotals, totalDuration, done }
  *   slide_update        → { tabId, slideIndex }
  */
 
 'use strict';
 
 const { WebSocketServer } = require('ws');
+const { scanCache } = require('./scan-cache');
 
 let wss = null;
 const clients = new Set();
 const progressTimers = new Map();
 const PROGRESS_DEBOUNCE_MS = 200;
 
-function initWebSocket(httpServer) {
-  wss = new WebSocketServer({ server: httpServer });
+function initWebSocket(httpServer, { extensionId, token }) {
+  wss = new WebSocketServer({
+    server: httpServer,
+    verifyClient: ({ origin, req }, done) => {
+      const offeredProtocols = (req.headers['sec-websocket-protocol'] || '')
+        .split(',')
+        .map(protocol => protocol.trim());
+      const authorized = require('./security').isAllowedOrigin(origin, extensionId) &&
+        offeredProtocols.includes(`grabit-auth-${token}`);
+      done(authorized, authorized ? undefined : 403, authorized ? undefined : 'Forbidden');
+    }
+  });
 
   wss.on('connection', (ws) => {
     ws.isAlive = true;
@@ -47,6 +58,7 @@ function initWebSocket(httpServer) {
   }, 20000);
   wss.on('close', () => clearInterval(pingInterval));
   console.log('[WS] WebSocket server initialized');
+  return wss;
 }
 
 function broadcast(eventType, payload) {
@@ -59,18 +71,31 @@ function safeSend(ws, data, isString = false) {
   try { ws.send(isString ? data : JSON.stringify(data)); } catch {}
 }
 
-function broadcastProgress(id, progress) {
-  // Store the latest progress
-  progressTimers.set(id, progress);
+function broadcastProgress(id, progress, meta = {}, immediate = false) {
+  // Store the latest progress and optional meta (e.g., playlist counters)
+  progressTimers.set(id, { progress, meta });
+
+  // If immediate is requested, flush any pending debounce and broadcast right away
+  if (immediate) {
+    if (progressTimers.has(`${id}-timeout`)) {
+      clearTimeout(progressTimers.get(`${id}-timeout`));
+      progressTimers.delete(`${id}-timeout`);
+    }
+    const latest = progressTimers.get(id);
+    progressTimers.delete(id);
+    if (latest && latest.progress) broadcast('download_progress', { id, progress: latest.progress, ...latest.meta });
+    return;
+  }
 
   // Set up debounced broadcast if not already pending
   if (!progressTimers.has(`${id}-timeout`)) {
     progressTimers.set(`${id}-timeout`, setTimeout(() => {
-      const latestProgress = progressTimers.get(id);
+      const latest = progressTimers.get(id);
       progressTimers.delete(id);
       progressTimers.delete(`${id}-timeout`);
-      if (latestProgress) {
-        broadcast('download_progress', { id, progress: latestProgress });
+      if (latest && latest.progress) {
+        // Merge progress and meta into the broadcast payload
+        broadcast('download_progress', { id, progress: latest.progress, ...latest.meta });
       }
     }, PROGRESS_DEBOUNCE_MS));
   }
@@ -79,6 +104,10 @@ function broadcastProgress(id, progress) {
 function broadcastComplete(id, info) {
   if (progressTimers.has(id)) { clearTimeout(progressTimers.get(id)); progressTimers.delete(id); }
   broadcast('download_complete', { id, ...info });
+}
+
+function broadcastVideoComplete(id, info) {
+  broadcast('download_video_complete', { id, ...info });
 }
 
 function broadcastError(id, error) {
@@ -98,14 +127,43 @@ function broadcastProbeResult(tabId, result) {
   broadcast('probe_result', { tabId, result });
 }
 
-/** Called by playlist-worker.js as each batch of videos resolves. */
+/**
+ * Called by playlist-worker.js as each batch of videos resolves.
+ * Also persists progress to scan cache.
+ */
 function broadcastPlaylistProgress(playlistId, tabId, data) {
+  // Broadcast to clients
   broadcast('playlist_progress', { playlistId, tabId, ...data });
+
+  // Also save to scan cache
+  try {
+    const progress = {
+      scanId: data.scanId,
+      playlistId,
+      tabId,
+      scannedCount: (data.completed || 0) + (data.skipped || 0),
+      totalVideos: data.total,
+      videoTotals: data.videoTotals,
+      audioTotals: data.audioTotals,
+      videoSizeIsEstimate: data.videoSizeIsEstimate,
+      subtitleSizeIsEstimate: data.subtitleSizeIsEstimate,
+      audioSizeIsEstimate: data.audioSizeIsEstimate,
+      partial: data.partial,
+      skipped: data.skipped || 0,
+      totalDuration: data.totalDuration || 0,
+      completed: data.done,
+      lastUpdated: Date.now()
+    };
+    scanCache.save(tabId, playlistId, progress);
+  } catch (e) {
+    console.warn('[websocket] Failed to save scan progress:', e);
+  }
 }
 
 module.exports = {
   initWebSocket, broadcast,
   broadcastProgress, broadcastComplete, broadcastError,
+  broadcastVideoComplete,
   broadcastQueueUpdate, broadcastSlideUpdate,
   broadcastProbeResult, broadcastPlaylistProgress
 };
