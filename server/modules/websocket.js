@@ -22,8 +22,18 @@ const clients = new Set();
 const progressTimers = new Map();
 const PROGRESS_DEBOUNCE_MS = 200;
 
-function initWebSocket(httpServer) {
-  wss = new WebSocketServer({ server: httpServer });
+function initWebSocket(httpServer, { extensionId, token }) {
+  wss = new WebSocketServer({
+    server: httpServer,
+    verifyClient: ({ origin, req }, done) => {
+      const offeredProtocols = (req.headers['sec-websocket-protocol'] || '')
+        .split(',')
+        .map(protocol => protocol.trim());
+      const authorized = require('./security').isAllowedOrigin(origin, extensionId) &&
+        offeredProtocols.includes(`grabit-auth-${token}`);
+      done(authorized, authorized ? undefined : 403, authorized ? undefined : 'Forbidden');
+    }
+  });
 
   wss.on('connection', (ws) => {
     ws.isAlive = true;
@@ -48,6 +58,7 @@ function initWebSocket(httpServer) {
   }, 20000);
   wss.on('close', () => clearInterval(pingInterval));
   console.log('[WS] WebSocket server initialized');
+  return wss;
 }
 
 function broadcast(eventType, payload) {
@@ -93,6 +104,10 @@ function broadcastProgress(id, progress, meta = {}, immediate = false) {
 function broadcastComplete(id, info) {
   if (progressTimers.has(id)) { clearTimeout(progressTimers.get(id)); progressTimers.delete(id); }
   broadcast('download_complete', { id, ...info });
+}
+
+function broadcastVideoComplete(id, info) {
+  broadcast('download_video_complete', { id, ...info });
 }
 
 function broadcastError(id, error) {
@@ -148,6 +163,7 @@ function broadcastPlaylistProgress(playlistId, tabId, data) {
 module.exports = {
   initWebSocket, broadcast,
   broadcastProgress, broadcastComplete, broadcastError,
+  broadcastVideoComplete,
   broadcastQueueUpdate, broadcastSlideUpdate,
   broadcastProbeResult, broadcastPlaylistProgress
 };

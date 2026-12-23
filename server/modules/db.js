@@ -92,12 +92,32 @@ function writeJSON(file, data) {
   }
 }
 
+function writeSettings(settings) {
+  ensureDir();
+  const tempFile = `${SETTINGS_FILE}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(settings, null, 2), 'utf8');
+  fs.renameSync(tempFile, SETTINGS_FILE);
+}
+
 async function initDB() {
   ensureDir();
   _db.history = readJSON(HISTORY_FILE, []);
   _db.settings = deepMerge(DEFAULT_SETTINGS, readJSON(SETTINGS_FILE, {}));
-  _db.queue = []; // Always start fresh queue (persisted items were incomplete)
+  const savedQueue = readJSON(QUEUE_FILE, []);
+  _db.queue = Array.isArray(savedQueue) ? savedQueue : [];
+  if (!Array.isArray(savedQueue)) console.warn('[DB] Ignoring invalid persisted queue state');
   console.log(`[DB] Loaded ${_db.history.length} history entries`);
+}
+
+function getSavedQueue() { return _db.queue; }
+
+function saveQueue(items) {
+  if (!Array.isArray(items)) throw new TypeError('Queue state must be an array');
+  ensureDir();
+  const tempFile = `${QUEUE_FILE}.tmp`;
+  fs.writeFileSync(tempFile, JSON.stringify(items, null, 2), 'utf8');
+  fs.renameSync(tempFile, QUEUE_FILE);
+  _db.queue = items;
 }
 
 // ---- History ----
@@ -139,18 +159,21 @@ function searchHistory(query) {
 function getSettings() { return _db.settings; }
 
 function updateSettings(section, patch) {
-  if (_db.settings[section]) {
-    _db.settings[section] = { ..._db.settings[section], ...patch };
-  } else {
-    _db.settings[section] = patch;
-  }
-  writeJSON(SETTINGS_FILE, _db.settings);
+  const nextSettings = {
+    ..._db.settings,
+    [section]: _db.settings[section]
+      ? { ..._db.settings[section], ...patch }
+      : patch
+  };
+  writeSettings(nextSettings);
+  _db.settings = nextSettings;
   return _db.settings;
 }
 
 function resetSettings() {
-  _db.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
-  writeJSON(SETTINGS_FILE, _db.settings);
+  const defaultSettings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  writeSettings(defaultSettings);
+  _db.settings = defaultSettings;
   return _db.settings;
 }
 
@@ -170,5 +193,5 @@ function deepMerge(base, override) {
 module.exports = {
   initDB,
   getHistory, addHistory, updateHistory, deleteHistory, clearHistory, searchHistory,
-  getSettings, updateSettings, resetSettings
+  getSettings, updateSettings, resetSettings, getSavedQueue, saveQueue
 };

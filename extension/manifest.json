@@ -3,6 +3,7 @@
   "name": "GrabIt",
   "version": "4.0.0",
   "description": "Download YouTube, Instagram, and any media  — fast.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlilvrt7+WsgwXRY9L8ieKQ3eI1AYEkxDhm1zYEZTc0SUGxAM+RrFFByKCJ/ka9eA631sRUcEx92aVeOUzzmmf83ZUi9I7pxSAEr5BBiYNr6VLjIqDtgLGN62emUe2Trx23pg5fJIz1DeTczVDU80tQJmqcL37CtGRwZyQMAC2b8bbeJQfoSWYtLGqGP8p9lHyy8I9xxI4SjUrAUGcx9chSxzjH5Vpmpa38P2tXk8I3EmnWnLioWbZPMUqyfDTWDydjVRk9TkTf1ZfP8nm0EZdcNJ6FKIPDsCmtQibvOnTijQ7S6mEEtoRlRqdqCsb4LwHRH+K8p58EMzwLPSobuuQQIDAQAB",
   "permissions": [
     "activeTab",
     "storage",
@@ -14,7 +15,8 @@
     "cookies",
     "downloads",
     "offscreen",
-    "unlimitedStorage"
+    "unlimitedStorage",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "*://*/*"
@@ -24,7 +26,7 @@
     "type": "module"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http: https: ws: wss:"
   },
   "content_scripts": [
     {

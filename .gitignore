@@ -1,14 +1,20 @@
 # Log files
 logs/grabit-errors.log
 logs/grabit.log
+logs/*.log.*
 
 # Session and history data
 server/data/cookies.txt
 server/data/history.json
 server/data/settings.json
+server/data/queue.json
+server/data/server-token
+server/data/*.tmp
 
 #GrabIt Files
 GrabIt.zip
+GrabItSetup.exe
+dist/
 VDOWN/
 quality_sorting/
 stream_integration/
@@ -18,6 +24,10 @@ server/modules/cookies.js.backup
 server/cache/*
 
 extension/node_modules/
+server/node_modules/
+native-host/bin/
+native-host/obj/
+native-host/publish/
 
 
 #Stable Dates

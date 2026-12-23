@@ -1,180 +1,222 @@
-# GrabIt – Media Download Helper
+# GrabIt
 
-A lightweight, open‑source browser extension that detects and downloads video, audio, and other media streams from thousands of websites. Forked and modernized from the classic *Video Download Helper* project.
+GrabIt is a free, local-first Chrome extension and companion download server. The
+extension detects media and offers browser-managed downloads or server-backed
+downloads through `yt-dlp` and optional tools. The server listens only on
+`127.0.0.1`; it does not upload browsing history or downloads to a GrabIt
+service.
 
----
+Use GrabIt only for content you are authorized to download, and follow the
+website's terms, copyright rules, and applicable law. GrabIt does not promise
+that every website or media format will work.
 
-## Table of Contents
-- [Features](#features)
-- [Supported Platforms](#supported-platforms)
-- [Installation](#installation)
-- [Usage](#usage)
-- [Configuration](#configuration)
-- [Development](#development)
-- [Contributing](#contributing)
-- [License](#license)
+## Status and support
 
----
+| Component | Current support |
+|---|---|
+| Browser | Chrome desktop, Manifest V3 |
+| Native host installers | Windows, macOS, and Linux; x64 and arm64 host builds |
+| Server runtime | Node.js 22 or newer |
+| Browser-managed stream worker | Runs in the extension; does not need the local server for its supported flows |
 
-## Features
+Chrome is the first native-host target. Edge, Firefox, Opera, and minimum browser
+versions are not certified by the current installer. Do not rely on the
+previously advertised cross-browser compatibility until those targets have
+separate manifests, installers, and CI coverage.
 
-- **Universal detection** – Works on YouTube, Instagram, Vimeo, Dailymotion, and many other sites via site‑specific injectors.
-- **Stream detection** – Detects HLS, DASH, HDS, Smooth Streaming, common video files, and audio files; HDS and Smooth Streaming downloads use the local yt-dlp server queue.
-- **Unified UI** – Popup, sidebar, and detached history views built with custom elements and shadow DOM.
-- **Smart naming** – Powerful DSL (`smartnaming.js`) to generate file names from metadata (title, resolution, date, etc.).
-- **Cookie handling** – Import/export Netscape‑format cookies for sites that require authentication.
-- **History & stats** – Persistent download history (`history.json`) with timestamps, sizes, MIME types, and retry logic.
-- **Internationalization** – Full i18n support via `_locales` JSON files.
-- **Privacy‑first** – All data stays locally; no telemetry or external tracking.
-- **MIT licensed** – Free for personal and commercial use.
+## Install
 
----
+### 1. Install prerequisites
 
-## Supported Platforms
+- Windows users: download and extract `GrabIt-win-x64.zip` from GitHub Releases,
+  then run `GrabItSetup.exe`. It installs the local host and server, offers to
+  install missing tools with winget, copies the extension to
+  `%LOCALAPPDATA%\GrabIt\extension`, and opens Chrome's extensions page when
+  needed. Load that folder as an unpacked extension; the installer derives its
+  fixed Chrome ID automatically. If you already loaded an older GrabIt copy,
+  remove that unpacked entry once before loading this folder.
+- Running the standalone `GrabItSetup.exe` from a release downloads the
+  matching Windows source bundle first. Internet access is required.
+- For development from a source checkout, install Node.js 22+ and load
+  `extension/` as an unpacked extension from `chrome://extensions`.
 
-| Browser | Minimum Version |
-|---------|-----------------|
-| Chrome  | 88+ |
-| Edge    | 88+ |
-| Firefox | 91+ |
-| Opera   | 75+ |
+The installers do not silently install system packages or execute downloaded
+third-party binaries. Choose an installation source you trust:
 
-The extension uses the WebExtensions API, so it runs as a **service worker** (manifest V3) where supported, falling back to a background page otherwise.
+| Tool | Windows | macOS | Linux |
+|---|---|---|---|
+| Node.js | `OpenJS.NodeJS.LTS` (winget) | Homebrew (`brew install node`) or the official installer | Distribution package manager or the official Node.js instructions |
+| yt-dlp | `yt-dlp.yt-dlp` (winget) | Homebrew or `python3 -m pip install --user yt-dlp` | Distribution package manager or `python3 -m pip install --user yt-dlp` |
+| gallery-dl | `mikf.gallery-dl` (winget, optional) | `python3 -m pip install --user gallery-dl` | `python3 -m pip install --user gallery-dl` |
+| ffmpeg | `Gyan.FFmpeg.Shared` (winget) | Homebrew (`brew install ffmpeg`) | Distribution package manager |
 
----
+The Windows installer uses exact winget package IDs, asks before installing,
+and verifies that required commands are available afterward. Review package
+publisher information with `winget show --id <package-id> --exact` if you want
+to inspect a package before accepting. Restart Chrome after installing tools
+so the native host receives the updated `PATH`.
 
-## Installation
+### Build the Native Messaging host from source
 
-### As an Unpacked Extension (development / testing)
+Windows release bundles contain `GrabItSetup.exe`, a compact installer and
+Native Messaging host; end users do not need the .NET SDK. The other platform
+hosts use the self-contained .NET 10 application. To build those, choose your
+computer's OS and architecture from the repository root:
 
-1. **Clone / download** the repository.
-2. Open the browser’s extensions page:
-   - Chrome/Edge: `chrome://extensions`
-   - Firefox: `about:debugging#/runtime/this-firefox`
-3. Enable **Developer mode** (Chrome/Edge) or click **Load Temporary Add‑on** (Firefox).
-4. Click **Load unpacked** and select the `extension/` folder (the directory that contains `manifest.json`).
-5. The GrabIt icon should appear in the toolbar. Navigate to a supported site (e.g., YouTube) to see the detection bar.
-
-### Packaging for Distribution
-
-```bash
-# Chrome / Edge .zip → .crx
-cd extension
-zip -r ../GrabIt.zip *
-# Drag GrabIt.zip onto chrome://extensions with Developer mode on
-
-# Firefox .xpi (requires web-ext)
-npm install -g web-ext
-cd extension
-web-ext build
-# The generated .xpi is in web-ext-artifacts/
+```powershell
+dotnet publish native-host\GrabIt.NativeHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o native-host\publish\win-x64
 ```
 
----
+```bash
+dotnet publish native-host/GrabIt.NativeHost.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o native-host/publish/linux-x64
+# macOS Apple silicon: osx-arm64; Intel macOS: osx-x64
+# Linux ARM64: linux-arm64; Windows ARM64: win-arm64
+```
+
+The tagged-release workflow builds the host and attaches source bundles and
+the Windows setup executable to GitHub Releases. If using the Windows
+`install-windows.bat` script directly from a source checkout, first build a
+Windows host with the command above; the release `GrabItSetup.exe` handles this
+automatically from its bundle.
+
+### Register the host manually
+
+The installer copies the server files, installs locked npm dependencies,
+registers Chrome's Native Messaging host for the current user, and binds it to
+the fixed extension ID derived from the public key in `extension/manifest.json`.
+No ID prompt is needed. Host registration is per-user; winget may request
+elevation for a tool package depending on its installer.
+
+Windows:
+
+```bat
+install-windows.bat
+```
+
+macOS or Linux (run from the repository root):
+
+```bash
+bash scripts/install-unix.sh
+```
+
+Restart Chrome after registering the host. When the extension popup opens, the
+hidden `GrabitServer` host starts the local server. It shuts down after its
+download queue has no queued, retrying, or active jobs, HTTP requests, or
+playlist enrichment work for 15 seconds. Queue state is persisted so
+interrupted server downloads can be recovered when the server starts again.
+The installed host starts only after the extension popup requests it; it is not
+registered as a login startup task or system service.
+
+Downloads default to folders under `%USERPROFILE%\Downloads\GrabIt`. Change a
+folder in the popup's **Settings** tab under YouTube, Instagram, or Web; the
+extension saves each change automatically for server-backed downloads. These
+choices persist in `%LOCALAPPDATA%\GrabIt\server\data\settings.json` across
+Chrome and server restarts and installer updates. Resetting settings restores
+the defaults. Browser-managed stream downloads are saved by Chrome under its
+default `Downloads\Streams` folder.
+
+The uninstall scripts unregister the host and preserve application files,
+settings, history, cookies, and logs. Use `scripts/uninstall-windows.ps1` on
+Windows or `bash scripts/uninstall-unix.sh` on macOS/Linux; remove the
+application directory yourself only after backing up any data you want to keep.
 
 ## Usage
 
-1. **Navigate** to a page containing media (video, audio, livestream, etc.).
-2. The GrabIt icon will animate when detectable streams are found.
-3. Click the icon to open the **popup** (or sidebar if pinned).
-4. The popup lists all detected streams with icons, format, resolution, and size estimates.
-5. Click a stream to start the download. The file is saved to your default download folder (or a custom folder set in Settings).
-6. Monitor progress in the popup or open the **History** view from the toolbar button.
-7. Adjust preferences (theme, download folder, concurrency, smart‑naming rules, cookie import) via the **Settings** gear inside the popup.
+1. Browse to a page with media and open the GrabIt toolbar popup.
+2. Select a detected stream or use the site-specific download options.
+3. Use the queue and history views to monitor server-backed downloads.
+4. On a YouTube playlist, open the **VIDEOS** tab to select positions and
+   inclusive ranges (for example `1,2,4-9` or descending `9-1`).
 
----
+Some streams are processed in the browser and do not require the server. Other
+downloads require the native host, Node.js, and applicable media tools. The
+extension reports an error if the native host is not installed or the server
+cannot start.
 
-## Configuration
+## Local data and privacy
 
-All user‑specific data lives in the extension’s storage area and is persisted as JSON files:
+Server data is stored under `server/data/` in a source checkout, or in the
+application install directory for an installed host:
 
-| File            | Purpose |
-|-----------------|---------|
-| `settings.json` | User preferences (theme, download folder, max concurrent downloads, etc.) |
-| `history.json`  | Array of download objects (id, URL, filename, timestamps, status, MIME type, size, etc.) |
-| `cookies.txt`   | Netscape‑format cookie file for authenticated downloads (import/export via UI) |
+| File | Contents |
+|---|---|
+| `settings.json` | Download and application preferences |
+| `history.json` | Local download history |
+| `queue.json` | Persisted server download queue |
+| `cookies.txt` | Cookies explicitly imported or extracted for supported workflows |
+| `server-token` | Per-install token used to authenticate extension requests |
 
-These files are created automatically on first run; you can back them up or share them across profiles.
+Treat cookies, tokens, logs, and history as private. Do not attach them to public
+bug reports. The server binds to loopback, checks the Chrome extension origin,
+and requires the per-install token for HTTP and WebSocket requests. This is a
+local application boundary, not a substitute for keeping the computer and its
+user account secure.
 
----
+## Development and tests
 
-## Development
-
-### Project Structure
-```
-GrabIt/
-├─ extension/                 # Code packaged into the browser extension
-│  ├─ manifest.json           # Extension manifest
-│  ├─ _locales/               # i18n JSON files (en, it, ru, …)
-│  ├─ content/                # UI pages and shared scripts
-│  │   ├─ popup.html
-│  │   ├─ sidebar.html
-│  │   ├─ history.html
-│  │   ├─ panel.js            # Core UI logic (custom elements)
-│  │   ├─ register_components.js
-│  │   ├─ details.js
-│  │   ├─ translate.js
-│  │   ├─ smartnaming.js
-│  │   └─ injected/           # Site‑specific detectors (youtube.js, …)
-│  ├─ service/                # Background / service‑worker
-│  │   └─ main.js
-│  └─ data/                   # Runtime‑generated storage (not in repo)
-├─ VDown/                     # Legacy mirror (kept for compatibility)
-└─ README.md
-```
-
-### Build Steps
-No build step is required for basic development—just edit files under `extension/` and reload the extension in the browser.
-
-The checked-in QuickJS bundle is used to safely decode YouTube player signatures. To rebuild it after changing the QuickJS dependency:
-
-```bash
-cd extension
+```powershell
+cd server
 npm ci
-npm run build:qjs
+npm audit
+npm test
 ```
 
-#### Linting / Formatting (optional)
-The project follows a 2‑space indentation style with semicolons. You can enforce it with:
+The extension's source is under `extension/`; the local server is under
+`server/`. The `extension/scripts/background/THIRD_PARTY_LICENSES.txt` file
+records notices for bundled third-party browser assets. The GitHub Actions
+workflow runs server tests on Node.js 22 and 24, validates the extension
+manifest, and builds the Native Messaging host.
 
-```bash
-npm install --global prettier
-prettier --write "extension/**/*.{js,html,json}"
-```
+## Dependency and packaging choices
 
-#### Debugging
-- **Background / service worker**: Open the extension page → click “Service worker” (Chrome/Edge) or “Debug” (Firefox) to inspect the console.
-- **Content / injected scripts**: Open DevTools on the target page, then select the **Extensions** context or look for `moz-extension://…` sources.
-- **UI panels (popup/sidebar)**: Right‑click the GrabIt icon → “Inspect popup” (or sidebar) to open DevTools for that context.
+The Windows setup executable is a small online installer. It installs
+Node.js, yt-dlp, and FFmpeg through winget with consent; gallery-dl is optional.
+Tool packages are downloaded separately, so the installer stays small while
+the total setup still depends on which tools are missing. Three future
+distribution options are:
 
----
+1. **Bundled desktop installer:** ship a pinned Node runtime and selected tools
+   for each OS/architecture. This gives the smoothest setup, but increases
+   release size and requires license/notice review, signed updates, and frequent
+   security updates for every bundled component.
+2. **Package-manager bootstrapper:** detect `winget`/Python on Windows,
+   Homebrew on macOS, and apt/dnf/pacman or another supported manager on Linux.
+   Ask before installing, pin/verify versions and sources, and provide a manual
+   fallback when a manager or package is unavailable.
+3. **Hybrid installer:** bundle only the Native Messaging
+   host; detect Node and media tools; offer one-click package-manager commands
+   with explicit consent; retain a manual install path. Later, bundle the most
+   commonly needed runtime/tools if the project can maintain signed updates and
+   notices for them.
 
-## Contributing
+The installer does not bundle a Node/media-tool runtime. Choosing between
+these distribution models remains open. The extension public key fixes its
+Chrome ID for Native Messaging. The matching private signing key is not in the
+repository or release bundles; keep a secure backup before publishing updates
+to a browser store, since losing it prevents signing updates under the same ID.
 
-We welcome contributions! Please follow these steps:
+## Public release gates
 
-1. Fork the repository.
-2. Create a feature branch: `git checkout -b feature/awesome-feature`.
-3. Make your changes, adhering to the existing code style.
-4. If you add new UI strings, add them to `_locales/en/messages.json` and copy to other locales.
-5. Ensure the extension still loads without errors (check background and content‑script consoles).
-6. Commit with a clear message: `git commit -m "feat: add XYZ option to settings"`.
-7. Push to your fork and open a Pull Request against the `main` branch.
+The Native Messaging host and OS installers are new and still need clean-machine
+end-to-end testing on every advertised OS/architecture. Store publication also
+requires maintaining the extension signing key, signed/notarized binaries where
+required, dependency update and vulnerability processes, a permissions review,
+and verification that the MIT project license is compatible with all source
+provenance and contributor rights. GitHub release bundles include SHA-256
+checksums, but are not currently code-signed.
 
-### Reporting Issues
-When opening an issue, include:
-- Browser name and version.
-- Extension version (see `manifest.json`).
-- Steps to reproduce.
-- Any relevant console errors.
-- For site‑specific problems, provide a sample URL and note whether the detection bar appears.
+## Contributing and support
 
----
+Please include the GrabIt version, Chrome version, OS/architecture, steps to
+reproduce, and relevant sanitized logs when reporting a bug. Do not include
+cookies, authorization tokens, or private download URLs. Security issues should
+be reported privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-GrabIt is released under the **MIT License**. See the [`LICENSE`](LICENSE) file for the full text.
+GrabIt project code is provided under the MIT License; see [LICENSE](LICENSE).
+Bundled third-party components retain their own licenses and notices.
 
----
-
-*Developed with ❤️ for the open‑source community.*
+See [PRIVACY.md](PRIVACY.md) for the local-data and permission summary. Before
+publishing to a browser store, complete that store's privacy disclosures and
+review the extension's broad site permissions.

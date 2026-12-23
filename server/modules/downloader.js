@@ -16,14 +16,17 @@
 
 'use strict';
 
-const { spawn }  = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { promisify } = require('util');
 const path       = require('path');
 const fs         = require('fs');
 const os         = require('os');
 const { getCookiesArgs } = require('./cookies');
 const { getSettings }    = require('./db');
-const { broadcastProgress } = require('./websocket');
+const { broadcastProgress, broadcastVideoComplete } = require('./websocket');
+const { parsePlaylistSelection } = require('./playlist-selection');
 const log = require('./logger').child('downloader.js');
+const execFileAsync = promisify(execFile);
 
 function getYtDlpBin()    { return process.platform === 'win32' ? 'yt-dlp.exe'     : 'yt-dlp'; }
 function getGalleryDlBin(){ return process.platform === 'win32' ? 'gallery-dl.exe' : 'gallery-dl'; }
@@ -82,6 +85,315 @@ function ytRootBase(options, settings) {
   const ytBase = path.join(base, 'YT');
   ensureFolder(ytBase);
   return ytBase;
+}
+
+function youtubeVideoId(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname === 'youtu.be') return parsed.pathname.split('/').filter(Boolean)[0] || null;
+    return parsed.searchParams.get('v') ||
+      parsed.pathname.match(/\/(?:shorts|live|embed)\/([^/?]+)/)?.[1] ||
+      null;
+  } catch {
+    return null;
+  }
+}
+
+function getFfprobeBin() {
+  const ffmpeg = getFfmpegBin();
+  const binary = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
+  return path.isAbsolute(ffmpeg) ? path.join(path.dirname(ffmpeg), binary) : binary;
+}
+
+function ytTempFolder(options, settings) {
+  return ensureFolder(path.join(ytRootBase(options, settings), '.tmp'));
+}
+
+function addYtTempPath(args, tempFolder) {
+  args.splice(Math.max(0, args.length - 1), 0, '--paths', `temp:${tempFolder}`);
+}
+
+function youtubeOutputTemplate(folder, options = {}) {
+  const prefix = Number.isSafeInteger(Number(options.playlistPosition)) && Number(options.playlistPosition) > 0
+    ? `${String(Number(options.playlistPosition)).padStart(3, '0')} - `
+    : '';
+  return path.join(folder, `${prefix}%(title)s [%(id)s].%(ext)s`);
+}
+
+async function probeMediaFile(filePath) {
+  const { stdout } = await execFileAsync(getFfprobeBin(), [
+    '-v', 'error',
+    '-show_entries', 'format=duration:stream=codec_type:stream_tags=language',
+    '-of', 'json',
+    filePath
+  ], { windowsHide: true, timeout: 30000, maxBuffer: 1024 * 1024 });
+  return JSON.parse(stdout);
+}
+
+async function subtitleLanguages(filePath) {
+  const metadata = await probeMediaFile(filePath);
+  return (metadata.streams || [])
+    .filter(stream => stream.codec_type === 'subtitle')
+    .map(stream => String(stream.tags?.language || '').toLowerCase())
+    .filter(Boolean);
+}
+
+function languageMatches(available, requested) {
+  const normalized = String(requested || '').toLowerCase();
+  const base = normalized.split('-')[0];
+  const isoToCode = { eng: 'en', spa: 'es', fra: 'fr', deu: 'de', ita: 'it', jpn: 'ja', kor: 'ko', por: 'pt', rus: 'ru', zho: 'zh', hin: 'hi', tel: 'te' };
+  return available.some(language =>
+    language === normalized ||
+    language.split('-')[0] === base ||
+    isoToCode[language] === base
+  );
+}
+
+function missingSubtitleLanguages(available, requested) {
+  return requested.filter(language => !languageMatches(available, language));
+}
+
+async function findExistingYouTubeVideo(folder, videoId, recoveryFolder) {
+  if (!videoId || !fs.existsSync(folder)) return null;
+  const videoExtensions = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.flv']);
+  const marker = `[${videoId}]`;
+  for (const name of fs.readdirSync(folder)) {
+    if (!name.includes(marker) || name.endsWith('.part') || name.includes('.part.')) continue;
+    const filePath = path.join(folder, name);
+    if (!fs.statSync(filePath).isFile()) continue;
+    if (!videoExtensions.has(path.extname(filePath).toLowerCase())) continue;
+    const verification = await verifyFile(filePath, { requireVideo: true });
+    if (verification.ok) return filePath;
+    if (/ffprobe.*(?:ENOENT|not found)|spawn .*ENOENT/i.test(verification.reason || '')) {
+      throw new Error(`Cannot verify existing video because ffprobe is unavailable: ${verification.reason}`);
+    }
+
+    const quarantineDir = ensureFolder(path.join(recoveryFolder, 'invalid'));
+    const quarantinePath = path.join(quarantineDir, `${Date.now()}-${path.basename(filePath)}`);
+    fs.renameSync(filePath, quarantinePath);
+    log.warn('findExistingYouTubeVideo', 'Moved invalid existing output aside before retrying', {
+      filePath,
+      quarantinePath,
+      reason: verification.reason
+    });
+  }
+  return null;
+}
+
+async function findExistingYouTubeAudio(folder, videoId) {
+  if (!videoId || !fs.existsSync(folder)) return null;
+  const extensions = new Set(['.mp3', '.m4a', '.aac', '.opus', '.flac', '.wav', '.ogg']);
+  const marker = `[${videoId}]`;
+  for (const name of fs.readdirSync(folder)) {
+    const filePath = path.join(folder, name);
+    if (!name.includes(marker) || !extensions.has(path.extname(filePath).toLowerCase())) continue;
+    const verification = await verifyFile(filePath, { requireAudio: true });
+    if (verification.ok) return filePath;
+  }
+  return null;
+}
+
+function requestedSubtitleLanguages(options, settings) {
+  const configured = options.subtitleLanguages || options.subLang || options.subtitleLang;
+  const defaultLanguage = configured || settings.autoSubtitleLang || 'en';
+  const languages = Array.isArray(defaultLanguage) ? defaultLanguage : String(defaultLanguage).split(',');
+  return [...new Set(languages
+    .map(language => String(language).trim())
+    .filter(Boolean))];
+}
+
+function findSubtitleSidecars(videoPath, requestedLanguages = []) {
+  if (!videoPath || !fs.existsSync(videoPath)) return [];
+  const folder = path.dirname(videoPath);
+  const filename = path.basename(videoPath);
+  const extension = path.extname(filename);
+  const basename = extension ? filename.slice(0, -extension.length) : filename;
+  const subtitleExtensions = new Set(['.srt', '.vtt', '.ass', '.ssa']);
+
+  return fs.readdirSync(folder)
+    .filter(name => {
+      const ext = path.extname(name).toLowerCase();
+      if (!subtitleExtensions.has(ext) ||
+          !(name === `${basename}${ext}` || name.startsWith(`${basename}.`))) return false;
+      if (!requestedLanguages.length) return true;
+      const language = subtitleLanguageTag(name);
+      return language === 'und' || requestedLanguages.some(requested => languageMatches([language], requested));
+    })
+    .map(name => path.join(folder, name));
+}
+
+function removeSubtitleSidecars(files) {
+  for (const file of files) {
+    try {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    } catch (error) {
+      log.warn('removeSubtitleSidecars', 'Could not remove verified subtitle sidecar', {
+        file,
+        error: error.message
+      });
+    }
+  }
+}
+
+async function downloadYouTubeSubtitles(url, folder, options, settings, tempFolder, downloadId, item) {
+  const languages = requestedSubtitleLanguages(options, settings);
+  const args = [
+    '--skip-download',
+    '--write-subs',
+    '--write-auto-subs',
+    '--sub-langs', languages.join(','),
+    '--sub-format', 'srt/vtt/best',
+    '--output', youtubeOutputTemplate(folder, options),
+    '--continue',
+    '--no-playlist',
+    '--no-warnings',
+    url
+  ];
+  addYtTempPath(args, tempFolder);
+  args.push(...getCookiesArgs('yt-dlp'));
+  return runYtDlp(args, downloadId, item);
+}
+
+function subtitleLanguageTag(filePath) {
+  const match = path.basename(filePath).match(/\.(\w{2,3}(?:-[A-Za-z0-9]+)?)\.(?:srt|vtt|ass|ssa)$/i);
+  if (!match) return 'und';
+  const language = match[1].toLowerCase();
+  const aliases = {
+    en: 'eng', es: 'spa', fr: 'fra', de: 'deu', it: 'ita',
+    ja: 'jpn', ko: 'kor', pt: 'por', ru: 'rus', zh: 'zho',
+    hi: 'hin', te: 'tel'
+  };
+  return aliases[language] || language.split('-')[0];
+}
+
+async function embedSubtitleSidecars(videoPath, sidecars, tempFolder, downloadId, item) {
+  if (!sidecars.length) return videoPath;
+  const extension = path.extname(videoPath).toLowerCase();
+  const subtitleCodec = extension === '.mp4' || extension === '.mov' ? 'mov_text' : 'srt';
+  const outputPath = path.join(tempFolder, `${path.basename(videoPath, extension)}-${Date.now()}.embedded${extension}`);
+  const args = ['-y', '-i', videoPath];
+  for (const sidecar of sidecars) args.push('-i', sidecar);
+  args.push('-map', '0', '-c', 'copy');
+  for (let index = 0; index < sidecars.length; index++) {
+    args.push('-map', `${index + 1}:s:0`, '-c:s', subtitleCodec,
+      `-metadata:s:s:${index}`, `language=${subtitleLanguageTag(sidecars[index])}`);
+  }
+  args.push('-map_metadata', '0', outputPath);
+  if (item?.tempFiles && !item.tempFiles.includes(outputPath)) item.tempFiles.push(outputPath);
+  await spawnProcess(getFfmpegBin(), args, downloadId, item, () => null);
+
+  const verification = await verifyFile(outputPath);
+  if (!verification.ok) throw new Error(`Could not verify embedded subtitle output: ${verification.reason}`);
+  const originalMetadata = await probeMediaFile(videoPath);
+  const embeddedMetadata = await probeMediaFile(outputPath);
+  const originalCount = (originalMetadata.streams || []).filter(stream => stream.codec_type === 'subtitle').length;
+  const embeddedCount = (embeddedMetadata.streams || []).filter(stream => stream.codec_type === 'subtitle').length;
+  if (embeddedCount <= originalCount) {
+    throw new Error('FFmpeg completed but no embedded subtitle stream was detected');
+  }
+
+  const backupPath = `${videoPath}.grabit-backup-${Date.now()}`;
+  fs.renameSync(videoPath, backupPath);
+  try {
+    fs.renameSync(outputPath, videoPath);
+    const finalCheck = await verifyFile(videoPath);
+    if (!finalCheck.ok) throw new Error(`Final video verification failed: ${finalCheck.reason}`);
+    fs.unlinkSync(backupPath);
+  } catch (error) {
+    if (fs.existsSync(videoPath)) fs.unlinkSync(videoPath);
+    fs.renameSync(backupPath, videoPath);
+    throw error;
+  }
+  if (item?.tempFiles) item.tempFiles = item.tempFiles.filter(file => file !== outputPath);
+  return videoPath;
+}
+
+async function withYouTubeDownloadLock(lockRoot, videoId, operation, item) {
+  if (!videoId) return operation();
+  const lockDir = ensureFolder(path.join(lockRoot, 'locks'));
+  const lockPath = path.join(lockDir, `${sanitizeFilename(videoId)}.lock`);
+  let descriptor;
+  const deadline = Date.now() + 6 * 60 * 60 * 1000;
+  const recentlyCreated = () => {
+    try {
+      return Date.now() - fs.statSync(lockPath).mtimeMs < 10_000;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
+  };
+
+  while (descriptor === undefined) {
+    try {
+      descriptor = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(descriptor, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8');
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+
+      let active = true;
+      try {
+        const owner = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (!Number.isInteger(owner.pid) || owner.pid <= 0) {
+          active = recentlyCreated();
+        } else {
+          active = true;
+          process.kill(owner.pid, 0);
+        }
+      } catch (ownerError) {
+        if (ownerError.code === 'ENOENT') continue;
+        active = ownerError.code === 'EPERM' ||
+          (ownerError.code !== 'ESRCH' && recentlyCreated());
+      }
+
+      if (!active) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (unlinkError) {
+          if (unlinkError.code !== 'ENOENT') throw unlinkError;
+        }
+        continue;
+      }
+      if (item?.cancelled) throw new Error('Cancelled while waiting for another download to release its lock');
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for YouTube video lock ${videoId}`);
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+
+  try {
+    return await operation();
+  } finally {
+    fs.closeSync(descriptor);
+    try {
+      fs.unlinkSync(lockPath);
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        log.warn('withYouTubeDownloadLock', 'Could not remove download lock', {
+          lockPath,
+          error: error.message
+        });
+      }
+    }
+  }
+}
+
+function classifyDownloadError(error) {
+  const message = String(error?.message || error || '');
+  if (/private|unavailable|not available|removed|login required|age.?restricted|members.?only/i.test(message)) {
+    return { retryable: false, category: 'unavailable' };
+  }
+  if (/429|too many requests|rate.?limit/i.test(message)) {
+    return { retryable: true, category: 'rate_limit', delayMs: 30000 };
+  }
+  if (/403|forbidden/i.test(message)) {
+    return { retryable: true, category: 'forbidden', delayMs: 5000, alternateExtractor: true };
+  }
+  if (/ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|network|5\d\d/i.test(message)) {
+    return { retryable: true, category: 'network', delayMs: 2000 };
+  }
+  if (/requested format is not available/i.test(message)) {
+    return { retryable: false, category: 'format' };
+  }
+  return { retryable: false, category: 'unknown' };
 }
 
 // Helper function to convert WebP to JPG using ffmpeg
@@ -437,7 +749,7 @@ function spawnProcess(bin, args, downloadId, item, parseLine) {
         log.debug(FN, 'stdout', {
           downloadId,
           line: trimmed.slice(0, 300)
-        });
+        }, item);
       }
 
       if (item?.cancelled) {
@@ -726,107 +1038,6 @@ function spawnProcess(bin, args, downloadId, item, parseLine) {
         });
       }
 
-      // ─────────────────────────────────────────────
-      // Remove subtitle sidecars after successful
-      // --embed-subs operation.
-      // ─────────────────────────────────────────────
-      const hasEmbedSubs = args.some(
-  arg => arg === '--embed-subs'
-);
-
-if (isYtDlp && hasEmbedSubs) {
-  const subtitleExtensions = new Set([
-    '.srt',
-    '.vtt',
-    '.ass',
-    '.ssa'
-  ]);
-
-  const subtitleFiles = new Set();
-
-  // Look for subtitle files associated with every
-  // downloaded/merged output file.
-  for (const file of files) {
-    if (!file || typeof file !== 'string') continue;
-
-    const fullPath = path.resolve(file);
-    const dir = path.dirname(fullPath);
-    const filename = path.basename(fullPath);
-    const ext = path.extname(filename);
-
-    if (!ext) continue;
-
-    const baseName = filename.slice(
-      0,
-      -ext.length
-    );
-
-    try {
-      if (!fs.existsSync(dir)) continue;
-
-      for (const name of fs.readdirSync(dir)) {
-        const candidateExt = path.extname(name).toLowerCase();
-
-        if (!subtitleExtensions.has(candidateExt)) {
-          continue;
-        }
-
-        /*
-         * Matches:
-         *
-         * Video [ID].srt
-         * Video [ID].en.srt
-         * Video [ID].en-US.srt
-         * Video [ID].vtt
-         *
-         * but does NOT delete unrelated subtitle files.
-         */
-        if (
-          name === `${baseName}${candidateExt}` ||
-          name.startsWith(`${baseName}.`)
-        ) {
-          subtitleFiles.add(
-            path.join(dir, name)
-          );
-        }
-      }
-    } catch (err) {
-      log.warn(
-        FN,
-        'Failed to scan for subtitle sidecars',
-        {
-          directory: dir,
-          error: err.message
-        }
-      );
-    }
-  }
-
-  // Delete only subtitle sidecars discovered
-  // next to the actual downloaded output.
-  for (const subtitleFile of subtitleFiles) {
-    try {
-      if (fs.existsSync(subtitleFile)) {
-        fs.unlinkSync(subtitleFile);
-
-        log.debug(
-          FN,
-          `Deleted embedded-subtitle sidecar: ${path.basename(subtitleFile)}`
-        );
-      }
-    } catch (err) {
-      log.warn(
-        FN,
-        'Failed to delete subtitle sidecar',
-        {
-          subtitleFile,
-          error: err.message
-        }
-      );
-    }
-  }
-}
-
       resolve({
         success: true,
         file: files[files.length - 1] || null,
@@ -1044,8 +1255,27 @@ function runGalleryDl(args, downloadId, item) {
 async function downloadYouTubeVideo(url, options = {}, downloadId, item) {
   const settings = getSettings().youtube || {};
   const ytBase = ytRootBase(options, settings);
-  const folder = ensureFolder(path.join(ytBase, 'Videos'));
+  const folder = ensureFolder(options.outputFolder || path.join(ytBase, 'Videos'));
+  const tempFolder = ytTempFolder(options, settings);
+  const videoId = options.videoId || youtubeVideoId(url);
 
+  return withYouTubeDownloadLock(tempFolder, videoId, async () => {
+    const existing = await findExistingYouTubeVideo(folder, videoId, tempFolder);
+    if (existing) {
+      log.info('downloadYouTubeVideo', 'Reusing verified existing video', { downloadId, file: existing });
+      return { success: true, file: existing, files: [existing], reused: true };
+    }
+    const result = await downloadYouTubeVideoUnlocked(url, options, downloadId, item, settings, folder, tempFolder);
+    let outputFile = result.file;
+    if (!outputFile || !(await verifyFile(outputFile, { requireVideo: true })).ok) {
+      outputFile = await findExistingYouTubeVideo(folder, videoId, tempFolder);
+    }
+    if (!outputFile) throw new Error('YouTube download completed without a verifiable video output');
+    return { ...result, file: outputFile };
+  }, item);
+}
+
+async function downloadYouTubeVideoUnlocked(url, options, downloadId, item, settings, folder, tempFolder) {
   const quality =
     options.quality ||
     settings.defaultQuality ||
@@ -1072,8 +1302,10 @@ async function downloadYouTubeVideo(url, options = {}, downloadId, item) {
     '--ffmpeg-location', getFfmpegBin(),
 
     '--output',
-    path.join(folder, '%(title)s [%(id)s].%(ext)s'),
+    youtubeOutputTemplate(folder, options),
 
+    '--continue',
+    '--no-overwrites',
     '--no-playlist',
 
     '--convert-thumbnails', 'jpg',
@@ -1087,6 +1319,10 @@ async function downloadYouTubeVideo(url, options = {}, downloadId, item) {
     url
   ];
 
+  addYtTempPath(args, tempFolder);
+  if (options.alternateExtractor) {
+    args.splice(args.length - 1, 0, '--extractor-args', 'youtube:player_client=web');
+  }
   args.push(...getCookiesArgs('yt-dlp'));
 
   if (settings.sponsorBlock) {
@@ -1105,11 +1341,19 @@ async function downloadYouTubeVideo(url, options = {}, downloadId, item) {
     );
   }
 
-  return runYtDlp(
-    args,
-    downloadId,
-    item
-  );
+  try {
+    return await runYtDlp(args, downloadId, item);
+  } catch (error) {
+    if (!/requested format is not available/i.test(String(error.message || error))) throw error;
+    const fallbackArgs = args.slice();
+    const formatIndex = fallbackArgs.indexOf('--format');
+    fallbackArgs[formatIndex + 1] = quality === 'best' ? 'best' : `best[height<=${quality === 'recommended' ? 720 : parseInt(quality) || 720}]/best`;
+    log.warn('downloadYouTubeVideo', 'Selected format unavailable; retrying with a compatible fallback', {
+      downloadId,
+      quality
+    });
+    return runYtDlp(fallbackArgs, downloadId, item);
+  }
 }
 
 
@@ -1263,17 +1507,101 @@ async function downloadYouTubeVideo(url, options = {}, downloadId, item) {
 async function downloadYouTubeVideoWithSubs(url, options = {}, downloadId, item) {
   const settings = getSettings().youtube || {};
   const ytBase = ytRootBase(options, settings);
-  const folder = ensureFolder(
-  options.outputFolder ||
-  path.join(ytBase, 'Videos')
-);
+  const folder = ensureFolder(options.outputFolder || path.join(ytBase, 'Videos'));
+  const tempFolder = ytTempFolder(options, settings);
+  const videoId = options.videoId || youtubeVideoId(url);
+  const languages = requestedSubtitleLanguages(options, settings);
+
+  return withYouTubeDownloadLock(tempFolder, videoId, async () => {
+    if (!options.subsOnly) {
+      const existing = await findExistingYouTubeVideo(folder, videoId, tempFolder);
+      if (existing) {
+        const embeddedLanguages = await subtitleLanguages(existing);
+        const missingBefore = missingSubtitleLanguages(embeddedLanguages, languages);
+        if (!missingBefore.length) {
+          log.info('downloadYouTubeVideoWithSubs', 'Reusing video with requested subtitles', {
+            downloadId,
+            file: existing,
+            languages
+          });
+          return { success: true, file: existing, files: [existing], reused: true };
+        }
+
+        await downloadYouTubeSubtitles(url, folder, options, settings, tempFolder, downloadId, item);
+        const sidecars = findSubtitleSidecars(existing, languages);
+        if (!sidecars.length) {
+          const warning = `Some requested subtitles were unavailable (${missingBefore.join(', ')}); reused the existing video.`;
+          if (item?.options) item.options.subtitleWarning = warning;
+          log.warn('downloadYouTubeVideoWithSubs', warning, { downloadId, file: existing });
+          return { success: true, file: existing, files: [existing], reusedVideo: true, subtitleWarning: warning };
+        }
+        const embeddedFile = await embedSubtitleSidecars(existing, sidecars, tempFolder, downloadId, item);
+        const finalLanguages = await subtitleLanguages(embeddedFile);
+        const missingAfter = missingSubtitleLanguages(finalLanguages, languages);
+        if (missingAfter.length === languages.length) {
+          throw new Error(`Subtitle embedding verification failed for ${languages.join(', ')}`);
+        }
+        if (!missingAfter.length) removeSubtitleSidecars(sidecars);
+        const warning = missingAfter.length
+          ? `Some requested subtitles were unavailable (${missingAfter.join(', ')}).`
+          : null;
+        if (warning && item?.options) item.options.subtitleWarning = warning;
+        return {
+          success: true,
+          file: embeddedFile,
+          files: [embeddedFile],
+          reusedVideo: true,
+          subtitleLanguages: finalLanguages,
+          subtitleWarning: warning
+        };
+      }
+    }
+
+    const result = await downloadYouTubeVideoWithSubsUnlocked(
+      url, options, downloadId, item, settings, folder, tempFolder
+    );
+    if (options.subsOnly) return result;
+
+    let outputFile = result.file;
+    if (!outputFile || !(await verifyFile(outputFile)).ok) {
+      outputFile = await findExistingYouTubeVideo(folder, videoId, tempFolder);
+    }
+    if (!outputFile) throw new Error('YouTube download completed without a verifiable output file');
+
+    let embeddedLanguages = await subtitleLanguages(outputFile);
+    let missingLanguages = missingSubtitleLanguages(embeddedLanguages, languages);
+    let embeddedSidecars = [];
+    if (missingLanguages.length) {
+      const sidecars = findSubtitleSidecars(outputFile, languages);
+      if (sidecars.length) {
+        embeddedSidecars = sidecars;
+        outputFile = await embedSubtitleSidecars(outputFile, sidecars, tempFolder, downloadId, item);
+        embeddedLanguages = await subtitleLanguages(outputFile);
+      } else {
+        const warning = `Some requested subtitles were unavailable (${missingLanguages.join(', ')}); video completed with available subtitles.`;
+        if (item?.options) item.options.subtitleWarning = warning;
+        log.warn('downloadYouTubeVideoWithSubs', warning, { downloadId, file: outputFile });
+        return { ...result, success: true, file: outputFile, subtitleWarning: warning };
+      }
+    }
+    missingLanguages = missingSubtitleLanguages(embeddedLanguages, languages);
+    if (embeddedSidecars.length && missingLanguages.length === languages.length) {
+      throw new Error(`Subtitle embedding verification failed for ${languages.join(', ')}`);
+    }
+
+    if (!missingLanguages.length) removeSubtitleSidecars(embeddedSidecars);
+    const warning = missingLanguages.length
+      ? `Some requested subtitles were unavailable (${missingLanguages.join(', ')}).`
+      : null;
+    if (warning && item?.options) item.options.subtitleWarning = warning;
+    return { ...result, success: true, file: outputFile, subtitleLanguages: embeddedLanguages, subtitleWarning: warning };
+  }, item);
+}
+
+async function downloadYouTubeVideoWithSubsUnlocked(url, options, downloadId, item, settings, folder, tempFolder) {
   const quality = options.quality || 'recommended';
   const subsOnly = options.subsOnly || false;
-  const subLang =
-    options.subLang ||
-    options.subtitleLang ||
-    settings.autoSubtitleLang ||
-    'en,en-US,en-GB';
+  const subLang = requestedSubtitleLanguages(options, settings).join(',');
 
   // ─────────────────────────────────────────────
   // SUBTITLES ONLY
@@ -1286,12 +1614,17 @@ async function downloadYouTubeVideoWithSubs(url, options = {}, downloadId, item)
       '--sub-langs', subLang,
       '--sub-format', 'srt/vtt/best',
       '--output',
-      path.join(folder, '%(title)s [%(id)s].%(ext)s'),
+      youtubeOutputTemplate(folder, options),
+      '--continue',
       '--no-playlist',
       '--no-warnings',
       url
     ];
 
+    addYtTempPath(args, tempFolder);
+    if (options.alternateExtractor) {
+      args.splice(args.length - 1, 0, '--extractor-args', 'youtube:player_client=web');
+    }
     args.push(...getCookiesArgs('yt-dlp'));
 
     return runYtDlp(args, downloadId, item);
@@ -1336,8 +1669,10 @@ for (const formatStr of formatCandidates) {
     '--embed-subs',
 
     '--output',
-    path.join(folder, '%(title)s [%(id)s].%(ext)s'),
+    youtubeOutputTemplate(folder, options),
 
+    '--continue',
+    '--no-overwrites',
     '--no-playlist',
     '--add-metadata',
     '--progress',
@@ -1347,6 +1682,10 @@ for (const formatStr of formatCandidates) {
     url
   ];
 
+  addYtTempPath(args, tempFolder);
+  if (options.alternateExtractor) {
+    args.splice(args.length - 1, 0, '--extractor-args', 'youtube:player_client=web');
+  }
   args.push(...getCookiesArgs('yt-dlp'));
 
   if (settings.sponsorBlock) {
@@ -1490,41 +1829,57 @@ throw lastError || new Error('No compatible YouTube format found');
 async function downloadYouTubeAudio(url, options = {}, downloadId, item) {
   const settings = getSettings().youtube || {};
   const ytBase = ytRootBase(options, settings);
-  const folder = ensureFolder(path.join(ytBase, 'Audio'));
+  const folder = ensureFolder(options.outputFolder || path.join(ytBase, 'Audio'));
+  const tempFolder = ytTempFolder(options, settings);
   const format = options.format || settings.preferredAudioFormat || 'mp3';
+  const videoId = options.videoId || youtubeVideoId(url);
 
-  const args = [
-    '--format', 'bestaudio',
-    '--extract-audio',
-    '--audio-format', format,
-    '--audio-quality', format === 'mp3' ? '192' : '0',
-    '--convert-thumbnails', 'jpg',
-    '--embed-thumbnail',
-    '--add-metadata',
-    '--output', path.join(folder, '%(title)s [%(id)s].%(ext)s'),
-    '--no-playlist',
-    '--progress',
-    '--newline',
-    '--no-warnings',
-    url
-  ];
+  return withYouTubeDownloadLock(tempFolder, videoId, async () => {
+    const args = [
+      '--format', 'bestaudio',
+      '--extract-audio',
+      '--audio-format', format,
+      '--audio-quality', format === 'mp3' ? '192' : '0',
+      '--convert-thumbnails', 'jpg',
+      '--embed-thumbnail',
+      '--add-metadata',
+      '--output', youtubeOutputTemplate(folder, options),
+      '--continue',
+      '--no-overwrites',
+      '--no-playlist',
+      '--progress',
+      '--newline',
+      '--no-warnings',
+      url
+    ];
 
-  args.push(...getCookiesArgs('yt-dlp'));
+    addYtTempPath(args, tempFolder);
+    if (options.alternateExtractor) {
+      args.splice(args.length - 1, 0, '--extractor-args', 'youtube:player_client=web');
+    }
+    args.push(...getCookiesArgs('yt-dlp'));
 
-  if (settings.sponsorBlock) {
-    args.push('--sponsorblock-remove', 'all');
-  }
+    if (settings.sponsorBlock) {
+      args.push('--sponsorblock-remove', 'all');
+    }
 
-  if (settings.customArgs) {
-    args.push(
-      ...settings.customArgs
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean)
-    );
-  }
+    if (settings.customArgs) {
+      args.push(
+        ...settings.customArgs
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean)
+      );
+    }
 
-  return runYtDlp(args, downloadId, item);
+    const result = await runYtDlp(args, downloadId, item);
+    let outputFile = result.file;
+    if (!outputFile || !(await verifyFile(outputFile, { requireAudio: true })).ok) {
+      outputFile = await findExistingYouTubeAudio(folder, videoId);
+    }
+    if (!outputFile) throw new Error('YouTube audio download completed without a verifiable audio file');
+    return { ...result, file: outputFile };
+  }, item);
 }
 
 async function extractPlaylistEntries(url, downloadId, _item) {
@@ -1543,7 +1898,7 @@ async function extractPlaylistEntries(url, downloadId, _item) {
   args.push(...getCookiesArgs('yt-dlp'));
 
   const entries = [];
-  const seenIds = new Set();
+  const unavailable = new Set(['unavailable', 'needs_auth', 'subscriber_only', 'premium_only']);
 
   return new Promise((resolve, reject) => {
     let stdout = '';
@@ -1611,16 +1966,15 @@ async function extractPlaylistEntries(url, downloadId, _item) {
             continue;
           }
 
-          // Prevent duplicate videos.
-          if (seenIds.has(entry.id)) {
+          if (unavailable.has(entry.availability) ||
+              /^\[(Deleted|Private) video\]$/.test(entry.title || '')) {
             continue;
           }
-
-          seenIds.add(entry.id);
 
           entries.push({
             id: entry.id,
             title: entry.title || `Video ${entry.id}`,
+            channel: entry.channel || entry.uploader || entry.channel_url || '',
             url:
               entry.webpage_url ||
               entry.url ||
@@ -1683,9 +2037,143 @@ async function extractPlaylistEntries(url, downloadId, _item) {
   });
 }
 
+async function downloadSelectedYouTubePlaylist(url, options, downloadId, item, folder, playlistName) {
+  item = item || { options: {}, cancelled: false };
+  const entries = await extractPlaylistEntries(url, downloadId, item);
+  const positions = parsePlaylistSelection(options.playlistSelection, entries.length);
+  const completedPositions = new Set(
+    (item.options.completedPlaylistPositions || []).map(Number)
+  );
+  const completedVideos = [];
+  for (const savedVideo of item.completedVideos || []) {
+    const verification = savedVideo.file
+      ? await verifyFile(savedVideo.file, { requireVideo: !options.audioOnly })
+      : { ok: false };
+    if (verification.ok && Number.isSafeInteger(Number(savedVideo.position))) {
+      completedVideos.push(savedVideo);
+      completedPositions.add(Number(savedVideo.position));
+    } else {
+      completedPositions.delete(Number(savedVideo.position));
+    }
+  }
+  const selectedEntries = positions
+    .map(position => ({ position, entry: entries[position - 1] }))
+    .filter(selection => !completedPositions.has(selection.position));
+  if (!positions.length) throw new Error('No playlist videos were selected');
+
+  const selectedPositionSet = new Set(positions);
+  const completedSelectedCount = () =>
+    completedVideos.filter(video => selectedPositionSet.has(Number(video.position))).length;
+  item.options.playlistTotal = positions.length;
+  item.options.playlistDownloaded = completedSelectedCount();
+  item.options.failedPlaylistSelection = '';
+  item.options.failedVideos = [];
+  const failedVideos = [];
+  const files = completedVideos.map(video => video.file).filter(Boolean);
+
+  for (let index = 0; index < selectedEntries.length; index++) {
+    const { position, entry } = selectedEntries[index];
+    if (item.cancelled) throw new Error('Cancelled');
+    const channelName = entry.channel || entry.uploader || options.channelName || '';
+    const videoOptions = {
+      quality: options.quality,
+      format: options.format,
+      subtitleLanguages: options.subtitleLanguages,
+      subtitleLang: options.subtitleLang || options.subLang,
+      outputFolder: folder,
+      playlistPosition: entry.playlist_index || position,
+      videoId: entry.id,
+      channelName
+    };
+
+    try {
+      let result;
+      if (options.audioOnly) {
+        result = await downloadYouTubeAudio(entry.url, videoOptions, downloadId, item);
+      } else if (options.subtitles) {
+        result = await downloadYouTubeVideoWithSubs(entry.url, videoOptions, downloadId, item);
+      } else {
+        result = await downloadYouTubeVideo(entry.url, videoOptions, downloadId, item);
+      }
+
+      const candidates = [...new Set([result.file, ...(result.files || [])].filter(Boolean))]
+        .filter(file => /\.(mp4|mkv|webm|mov|m4v|avi|mp3|m4a|aac|opus|flac|wav|ogg)$/i.test(file));
+      const verifiedFiles = [];
+      for (const candidate of candidates) {
+        const verification = await verifyFile(candidate);
+        if (verification.ok) verifiedFiles.push(candidate);
+      }
+      if (!verifiedFiles.length) throw new Error('Download finished without a valid media file');
+
+      const file = result.file && verifiedFiles.includes(result.file)
+        ? result.file
+        : verifiedFiles[verifiedFiles.length - 1];
+      files.push(...verifiedFiles);
+      completedVideos.push({ position, title: entry.title, videoId: entry.id, file });
+      completedPositions.add(position);
+      item.options.completedPlaylistPositions = Array.from(completedPositions).sort((a, b) => a - b);
+      item.completedVideos = completedVideos.slice();
+      item.options.playlistDownloaded = completedSelectedCount();
+      item.persistState?.();
+
+      broadcastVideoComplete(downloadId, {
+        videoId: entry.id,
+        title: entry.title,
+        channelName,
+        file,
+        position,
+        playlistName
+      });
+    } catch (error) {
+      if (item.cancelled) throw error;
+      failedVideos.push({
+        position,
+        title: entry.title,
+        videoId: entry.id,
+        channelName,
+        url: entry.url,
+        error: String(error.message || error).slice(0, 300)
+      });
+      item.options.failedVideos = failedVideos.slice();
+      item.options.failedPlaylistSelection = failedVideos.map(video => video.position).join(',');
+      item.persistState?.();
+      log.warn('downloadSelectedYouTubePlaylist', 'Playlist item failed; continuing with remaining selections', {
+        downloadId,
+        position,
+        videoId: entry.id,
+        error: error.message
+      });
+    }
+
+    broadcastProgress(downloadId, {
+      percent: 100,
+      speed: null,
+      eta: null,
+      totalSize: null
+    }, {
+      playlistDownloaded: completedSelectedCount(),
+      playlistTotal: positions.length,
+      playlistName
+    }, true);
+  }
+
+  item.options.failedPlaylistSelection = failedVideos.map(video => video.position).join(',');
+  item.options.failedVideos = failedVideos;
+  return {
+    success: completedVideos.length > 0,
+    file: files[files.length - 1] || null,
+    files,
+    completedVideos,
+    failedVideos,
+    stdout: '',
+    stderr: ''
+  };
+}
+
 async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
   const settings  = getSettings().youtube || {};
   const ytBase = ytRootBase(options, settings);
+  const tempFolder = ytTempFolder(options, settings);
   const audioOnly = options.audioOnly || false;
   const format    = options.format    || settings.preferredAudioFormat || 'mp3';
   const quality   = options.quality   || 'recommended';
@@ -1707,6 +2195,10 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
     item.options.playlistDownloaded = Number(item.options.playlistDownloaded) || 0;
   }
 
+  if (options.playlistSelection !== undefined) {
+    return downloadSelectedYouTubePlaylist(url, options, downloadId, item, folder, playlistName);
+  }
+
   const matchFilter = 'availability != "needs_auth" & availability != "unavailable"';
   const h = quality === 'recommended' ? 720 : parseInt(quality) || 720;
 
@@ -1720,9 +2212,10 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       '--embed-thumbnail', '--add-metadata',
       '--output', path.join(folder, '%(playlist_index)s - %(title)s.%(ext)s'),
       '--print', 'after_move:__GRABIT_PLAYLIST_DONE__%(playlist_index)s/%(n_entries)s',
-      '--continue', '--yes-playlist', '--match-filter', matchFilter,
+      '--continue', '--no-overwrites', '--yes-playlist', '--match-filter', matchFilter,
       '--progress', '--newline', '--no-warnings', '--ignore-errors', url
     ];
+    addYtTempPath(args, tempFolder);
     args.push(...getCookiesArgs('yt-dlp'));
     if (settings.sponsorBlock) args.push('--sponsorblock-remove', 'all');
     if (settings.customArgs) args.push(...settings.customArgs.trim().split(/\s+/).filter(Boolean));
@@ -1744,9 +2237,10 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       '--add-metadata',
       '--output', path.join(folder, '%(playlist_index)s - %(title)s [%(id)s].%(ext)s'),
       '--print', 'after_move:__GRABIT_PLAYLIST_DONE__%(playlist_index)s/%(n_entries)s',
-      '--continue', '--yes-playlist', '--match-filter', matchFilter,
+      '--continue', '--no-overwrites', '--yes-playlist', '--match-filter', matchFilter,
       '--progress', '--newline', '--no-warnings', '--ignore-errors', url
     ];
+    addYtTempPath(args, tempFolder);
     args.push(...getCookiesArgs('yt-dlp'));
     if (settings.sponsorBlock) args.push('--sponsorblock-remove', 'all');
     if (settings.customArgs) args.push(...settings.customArgs.trim().split(/\s+/).filter(Boolean));
@@ -1759,6 +2253,8 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
   if (!item.options) item.options = {};
   item.options.playlistTotal = 0; // Will be set after extracting entries
   item.options.playlistDownloaded = 0;
+  item.options.failedPlaylistSelection = '';
+  item.options.failedVideos = [];
 
   try {
     // Extract playlist entries
@@ -1777,6 +2273,7 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
     let allFiles = [];
     let combinedStdout = '';
     let combinedStderr = '';
+    const failedVideos = [];
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
@@ -1791,22 +2288,37 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       log.info('downloadYouTubePlaylist', `Downloading video ${i + 1}/${entries.length}: ${entry.title}`, { downloadId });
 
       // Download individual video with subtitles
-      const videoResult = await downloadYouTubeVideoWithSubs(
-  videoUrl,
-  {
-    quality: options.quality,
-    subLang: options.subLang ||
-      settings.autoSubtitleLang ||
-      'en,en-US,en-GB',
-
-    // Keep playlist videos inside:
-    // YT/Playlists/{playlistname}/
-    outputFolder: folder
-  },
-  downloadId,
-  item
-);
-
+      let videoResult;
+      try {
+        videoResult = await downloadYouTubeVideoWithSubs(
+          videoUrl,
+          {
+            quality: options.quality,
+            subtitleLanguages: options.subtitleLanguages,
+            subLang: options.subLang || settings.autoSubtitleLang || 'en',
+            outputFolder: folder,
+            playlistPosition: entry.playlist_index || i + 1,
+            videoId: entry.id
+          },
+          downloadId,
+          item
+        );
+      } catch (error) {
+        failedVideos.push({
+          position: i + 1,
+          title: entry.title,
+          videoId: entry.id,
+          url: videoUrl,
+          error: String(error.message || error).slice(0, 300)
+        });
+        log.warn('downloadYouTubePlaylist', 'Playlist item failed; continuing', {
+          downloadId,
+          position: i + 1,
+          videoId: entry.id,
+          error: error.message
+        });
+        continue;
+      }
 
       // Collect results
       results.push(videoResult);
@@ -1816,7 +2328,15 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       if (videoResult.stderr) combinedStderr += videoResult.stderr + '\n';
 
       // Update playlist progress
-      item.options.playlistDownloaded = i + 1;
+      item.options.playlistDownloaded = results.length;
+      broadcastVideoComplete(downloadId, {
+        videoId: entry.id,
+        title: entry.title,
+        channelName: entry.channel || entry.uploader || options.channelName || '',
+        file: videoResult.file,
+        position: i + 1,
+        playlistName
+      });
 
       try {
         const meta = {
@@ -1871,12 +2391,16 @@ async function downloadYouTubePlaylist(url, options = {}, downloadId, item) {
       log.warn('downloadYouTubePlaylist', 'Failed to broadcast final playlist progress', { error: e.message });
     }
 
-    log.info('downloadYouTubePlaylist', `Completed playlist download: ${item.options.playlistTotal}/${item.options.playlistTotal} videos`, { downloadId });
+    item.options.failedVideos = failedVideos;
+    item.options.failedPlaylistSelection = failedVideos.map(video => video.position).join(',');
+    log.info('downloadYouTubePlaylist', `Completed playlist download: ${results.length}/${entries.length} videos`, { downloadId });
 
     return {
-      success: true,
+      success: results.length > 0,
       file: allFiles.length > 0 ? allFiles[allFiles.length - 1] : null,
       files: allFiles,
+      completedVideos: results,
+      failedVideos,
       stdout: combinedStdout,
       stderr: combinedStderr
     };
@@ -1940,6 +2464,16 @@ function instagramMediaId(url) {
   return url.match(/(?:https?:\/\/)?(?:www\.)?instagram\.com\/(?:p|reel|tv)\/([A-Za-z0-9_-]+)\/?/)?.[1] || null;
 }
 
+function instagramOutputTemplate(folder, options = {}) {
+  const displayName = options.instagramDisplayName
+    ? sanitizeFilename(options.instagramDisplayName).slice(0, 100).replace(/%/g, '%%')
+    : '';
+  const prefix = displayName
+    ? `${displayName}_`
+    : '%(channel)s_';
+  return path.join(folder, `${prefix}%(id)s.%(ext)s`);
+}
+
 async function downloadInstagramReel(url, options = {}, downloadId, item) {
   const settings = getSettings().instagram || {};
   const folder   = igBase('Reels', options, settings);
@@ -1948,7 +2482,7 @@ async function downloadInstagramReel(url, options = {}, downloadId, item) {
   if (existing.length) return { success: true, file: existing[existing.length - 1], files: existing, folder };
   const args = [
     '--no-playlist',
-    '--output', path.join(folder, '%(channel)s_%(id)s.%(ext)s'),
+    '--output', instagramOutputTemplate(folder, options),
     '--progress', '--newline', '--no-warnings', url
   ];
   args.push(...getCookiesArgs('yt-dlp'));
@@ -1967,7 +2501,7 @@ async function downloadInstagramReelAudio(url, options = {}, downloadId, item) {
     '--convert-thumbnails', 'jpg',
     '--embed-thumbnail', '--add-metadata',
     '--no-playlist',
-    '--output', path.join(folder, '%(channel)s_%(id)s.%(ext)s'),
+    '--output', instagramOutputTemplate(folder, options),
     '--progress', '--newline', '--no-warnings', url
   ];
   args.push(...getCookiesArgs('yt-dlp'));
@@ -2469,11 +3003,29 @@ async function downloadGeneric(url, options = {}, downloadId, item) {
   return runYtDlp(args, downloadId, item);
 }
 
-async function verifyFile(filePath) {
+async function verifyFile(filePath, options = {}) {
   if (!filePath) return { ok: false, reason: 'No path' };
   try {
     const stat = fs.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) return { ok: false, reason: 'Empty or not a file' };
+    const extension = path.extname(filePath).toLowerCase();
+    const videoExtensions = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.avi', '.flv', '.ts', '.m4v']);
+    const audioExtensions = new Set(['.mp3', '.m4a', '.aac', '.opus', '.flac', '.wav', '.ogg']);
+
+    if (videoExtensions.has(extension) || audioExtensions.has(extension)) {
+      const metadata = await probeMediaFile(filePath);
+      const streams = metadata.streams || [];
+      if (!streams.length) return { ok: false, reason: 'No playable media streams were found' };
+      const hasVideo = streams.some(stream => stream.codec_type === 'video');
+      const hasAudio = streams.some(stream => stream.codec_type === 'audio');
+      const duration = Number(metadata.format?.duration) ||
+        Math.max(0, ...streams.map(stream => Number(stream.duration) || 0));
+      if (!(duration > 0)) return { ok: false, reason: 'Media duration is missing or zero' };
+      if (options.requireVideo && !hasVideo) return { ok: false, reason: 'No video stream was found' };
+      if (options.requireAudio && !hasAudio) return { ok: false, reason: 'No audio stream was found' };
+      return { ok: true, size: stat.size, path: filePath, duration, streams };
+    }
+
     return { ok: true, size: stat.size, path: filePath };
   } catch (e) {
     return { ok: false, reason: e.message };
@@ -2546,5 +3098,6 @@ module.exports = {
   downloadStream,
   verifyFile,
   formatGalleryDlFailure,
-  isGalleryDlFailureFatal
+  isGalleryDlFailureFatal,
+  classifyDownloadError
 };

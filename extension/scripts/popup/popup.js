@@ -11,6 +11,7 @@
 // ── State ─────────────────────────────────────────────────────────────────────
 const state = {
   serverOnline: false,
+  serverToken: null,
   activeTab: 'youtube',
   activeSettingsTab: 'youtube',
   currentTabId: null,
@@ -48,11 +49,43 @@ const SERVER = 'http://127.0.0.1:7272';
 const WS_URL = 'ws://127.0.0.1:7272';
 
 async function api(method, path, body) {
+  const verb = method.toUpperCase();
+  if (!state.serverToken || (verb !== 'GET' && !state.serverOnline)) {
+    state.serverToken = await startLocalServer();
+  }
   const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  opts.headers.Authorization = `Bearer ${state.serverToken}`;
   if (body) opts.body = JSON.stringify(body);
-  const r = await fetch(`${SERVER}${path}`, opts);
+  let r;
+  try {
+    r = await fetch(`${SERVER}${path}`, opts);
+  } catch (error) {
+    if (verb === 'GET') throw error;
+    state.serverToken = await startLocalServer();
+    opts.headers.Authorization = `Bearer ${state.serverToken}`;
+    r = await fetch(`${SERVER}${path}`, opts);
+  }
   if (!r.ok) throw new Error(await r.text());
   return r.json();
+}
+
+function startLocalServer() {
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage({ type: 'GRABIT_START_SERVER' }, response => {
+      if (chrome.runtime.lastError) {
+        reject(new Error(`GrabIt native host is unavailable: ${chrome.runtime.lastError.message}`));
+        return;
+      }
+      if (!response?.ok || !response.token) {
+        reject(new Error(response?.error || 'GrabIt server could not be started.'));
+        return;
+      }
+      state.serverToken = response.token;
+      setServerStatus(true);
+      connectWS();
+      resolve(response.token);
+    });
+  });
 }
 
 function toast(msg, type = '') {
@@ -429,30 +462,36 @@ async function getAllCookiesForExport() {
 // ── Server health ─────────────────────────────────────────────────────────────
 async function checkServer() {
   try {
-    const r = await fetch(`${SERVER}/health`, { signal: AbortSignal.timeout(2000) });
+    if (!state.serverToken) state.serverToken = await startLocalServer();
+    const r = await fetch(`${SERVER}/health`, {
+      headers: { Authorization: `Bearer ${state.serverToken}` },
+      signal: AbortSignal.timeout(2000)
+    });
     const data = await r.json();
     setServerStatus(data.ok);
     return data.ok;
-  } catch {
-    setServerStatus(false);
+  } catch (error) {
+    setServerStatus(false, error.message);
     return false;
   }
 }
 
-function setServerStatus(online) {
+function setServerStatus(online, error = '') {
   state.serverOnline = online;
   const dot = document.getElementById('server-dot');
   const label = document.getElementById('server-label');
   dot.className = online ? 'online' : 'offline';
-  label.textContent = online ? 'online' : 'offline';
+  label.textContent = online ? 'online' : (error.includes('native host') ? 'setup required' : 'offline');
   label.style.color = online ? 'var(--green)' : 'var(--red)';
+  label.title = error;
 }
 
 // ── WebSocket for real-time updates ──────────────────────────────────────────
 function connectWS() {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) return;
   try {
-    state.ws = new WebSocket(WS_URL);
+    if (!state.serverToken) return;
+    state.ws = new WebSocket(WS_URL, [`grabit-auth-${state.serverToken}`]);
     state.ws.onopen = () => { clearTimeout(state.wsRetry); };
     state.ws.onmessage = (e) => {
       try { handleWSMessage(JSON.parse(e.data)); } catch {}
@@ -488,7 +527,7 @@ function handleWSMessage(msg) {
     }
   }
   if (msg.type === 'download_complete') {
-    toast('Download complete!', 'success');
+    toast(`${msg.channelName || msg.title || 'Video'} downloaded successfully!`, 'success');
     loadHistory();
   }
   if (msg.type === 'download_error') {
@@ -629,7 +668,9 @@ async function probeYT(url) {
     }
   }
 
-  if (sizeMode === 'N') {
+  const isQuickPlaylist =
+    quick?.contentType === 'playlist' || quick?.contentType === 'mix_playlist';
+  if (sizeMode === 'N' && !isQuickPlaylist) {
     state.ytProbe = buildNoSizeYouTubeProbe(quick, url);
     document.getElementById('yt-loading').style.display = 'none';
     renderYTFull(state.ytProbe, url);
@@ -815,10 +856,10 @@ function renderYTFull(probe, url) {
         }
 
         subtitleSelect.value = selectedLang;
-        state.ytSubtitleLang = selectedLang;
+        state.ytSubtitleLanguages = [selectedLang];
 
         subtitleSelect.addEventListener('change', () => {
-          state.ytSubtitleLang = subtitleSelect.value;
+          state.ytSubtitleLanguages = Array.from(subtitleSelect.selectedOptions, option => option.value);
         });
       }
     }
@@ -829,7 +870,12 @@ function renderYTFull(probe, url) {
 }
 
 function escHtml(s) {
-  return String(s).replace(/&/g,'&').replace(/</g,'<').replace(/>/g,'>').replace(/"/g,'"');
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function fmtCount(n) {
@@ -945,7 +991,7 @@ function renderYTSubsPanel(probe) {
   // Language selector (dropdown) showing all languages directly
   const langSelect = langs.length ? `
     <div class="yt-quality-label" style="margin-top:8px">Subtitle language:</div>
-    <select id="subtitle-lang-select" style="width:100%;padding:4px 6px;border-radius:4px;border:1px solid var(--border);background:var(--bg3);color:var(--text);font-size:12px;">
+    <select id="subtitle-lang-select" multiple size="4" style="width:100%;padding:4px 6px;border-radius:4px;border:1px solid var(--border);background:var(--bg3);color:var(--text);font-size:12px;">
       ${langs.map(l => {
         const label = `${escHtml(l.name || l.code)}${l.isAuto ? ' (auto)' : ' (manual)'}`;
         // Pre-select English if available, otherwise first language
@@ -1020,6 +1066,8 @@ function renderYTPlaylistUI(probe) {
   const dur = probe.duration     ? `· ${fmtDuration(probe.duration)}` : '';
   const langs = (probe.subtitleInfo && probe.subtitleInfo.languages) || probe.subtitleLangs || [];
   const defaultLang = (state.settings?.youtube?.autoSubtitleLang) || 'en';
+  const entries = Array.isArray(probe.entries) ? probe.entries : [];
+  const selectionDefault = entries.length ? `1-${entries.length}` : '';
 
   const sizeStatus = probe.sizeMode === 'N'
     ? 'Sizes off'
@@ -1084,14 +1132,25 @@ function renderYTPlaylistUI(probe) {
 
     <!-- Tab bar: same style as single-video tabs -->
     <div class="yt-tab-bar">
-      <button class="yt-tab active" data-pl-tab="video">Video</button>
+      <button class="yt-tab active" data-pl-tab="video">📹 VIDEOS</button>
       <button class="yt-tab" data-pl-tab="subs">Video+Subs</button>
       <button class="yt-tab" data-pl-tab="audio">Audio</button>
     </div>
 
     <!-- Video panel -->
     <div class="yt-tab-panel" id="pl-panel-video">
-      <div class="yt-quality-label">Select quality — whole playlist download:</div>
+      <div class="yt-quality-label">VIDEOS — choose playlist positions to download:</div>
+      <div class="playlist-selection">
+        <div class="playlist-selection-controls">
+          <input id="playlist-video-selection" class="url-input" value="${selectionDefault}"
+            placeholder="Example: 1,2,4-9 or 9-1" aria-label="Playlist video numbers and ranges">
+          <button type="button" class="qi-btn" id="playlist-select-all">All</button>
+          <button type="button" class="qi-btn" id="playlist-select-none">None</button>
+        </div>
+        <div id="playlist-selection-status" class="playlist-selection-status" aria-live="polite"></div>
+        <div id="playlist-video-preview" class="playlist-video-list"></div>
+      </div>
+      <div class="yt-quality-label">Select quality for selected videos:</div>
       <div class="yt-quality-list">${videoRows}</div>
       ${progressBar}
     </div>
@@ -1103,10 +1162,10 @@ function renderYTPlaylistUI(probe) {
           Subtitles not available
         </div>
       ` : `
-        <div class="yt-quality-label">Select quality — whole playlist with embedded subtitles:</div>
+        <div class="yt-quality-label">Select quality — selected videos with embedded subtitles:</div>
         <div class="settings-row" style="padding:4px 0 6px;align-items:center;gap:8px">
           <div class="settings-label" style="font-size:11px;white-space:nowrap">Subtitle language</div>
-          <select id="pl-subtitle-lang" class="settings-select" style="max-width:120px">
+          <select id="pl-subtitle-lang" class="settings-select" multiple size="3" style="max-width:140px">
             ${langs.map(l => {
               const label = `${escHtml(l.name || l.code)}${l.isAuto ? ' (auto)' : ' (manual)'}`;
               return `<option value="${escHtml(l.code)}" ${l.code === defaultLang ? 'selected' : ''}>${label}</option>`;
@@ -1120,7 +1179,7 @@ function renderYTPlaylistUI(probe) {
 
     <!-- Audio panel -->
     <div class="yt-tab-panel" id="pl-panel-audio" style="display:none">
-      <div class="yt-quality-label">Select audio format — whole playlist audio only:</div>
+      <div class="yt-quality-label">Select audio format — selected videos, audio only:</div>
       <div class="yt-quality-list">${audioRows}</div>
     </div>`;
 }
@@ -1275,13 +1334,15 @@ function wireYTTabs(probe, url) {
   document.querySelectorAll('[data-yt-action]').forEach(btn => {
     btn.addEventListener('click', () => {
       const action = btn.dataset.ytAction;
-      const opts   = { quality: btn.dataset.quality, format: btn.dataset.audiofmt };
+      const opts   = {
+        quality: btn.dataset.quality,
+        format: btn.dataset.audiofmt,
+        channelName: probe.uploader || ''
+      };
       // If subtitle-related action, add selected subtitle language
       if (action === 'download_video_subs' || action === 'download_subs_only') {
-        const lang = state.ytSubtitleLang;
-        if (lang) {
-          opts.subtitleLang = lang;
-        }
+        const languages = state.ytSubtitleLanguages || [];
+        if (languages.length) opts.subtitleLanguages = languages;
       }
       startDownload({ url, action, platform: 'youtube', title: probe.title, options: opts });
     });
@@ -1289,6 +1350,49 @@ function wireYTTabs(probe, url) {
 }
 
 function wireYTPlaylist(probe, url) {
+  const entries = Array.isArray(probe.entries) ? probe.entries : [];
+  const selectionInput = document.getElementById('playlist-video-selection');
+  const selectionStatus = document.getElementById('playlist-selection-status');
+  const preview = document.getElementById('playlist-video-preview');
+
+  const renderSelectionPreview = () => {
+    if (!selectionInput || !selectionStatus || !preview) return;
+    try {
+      const positions = parsePlaylistSelectionForUi(selectionInput.value, entries.length);
+      if (!entries.length) {
+        selectionStatus.textContent = 'The video list is unavailable. Re-open the playlist after its videos load.';
+        preview.innerHTML = '';
+        return;
+      }
+      selectionStatus.textContent = `${positions.length} of ${entries.length} videos selected`;
+      preview.innerHTML = positions.map(position => {
+        const entry = entries[position - 1];
+        const thumbnail = safeImageUrl(entry.thumbnail);
+        return `<div class="playlist-video-row">
+          <span class="playlist-video-position">${position}.</span>
+          <div class="playlist-video-thumbnail">${thumbnail ? `<img src="${escHtml(thumbnail)}" alt="" loading="lazy">` : ''}</div>
+          <span class="playlist-video-title" title="${escHtml(entry.title || '')}">${escHtml(entry.title || `Video ${position}`)}</span>
+        </div>`;
+      }).join('');
+    } catch (error) {
+      selectionStatus.textContent = error.message;
+      preview.innerHTML = '';
+    }
+  };
+
+  selectionInput?.addEventListener('input', renderSelectionPreview);
+  document.getElementById('playlist-select-all')?.addEventListener('click', () => {
+    if (!selectionInput) return;
+    selectionInput.value = entries.length ? `1-${entries.length}` : '';
+    renderSelectionPreview();
+  });
+  document.getElementById('playlist-select-none')?.addEventListener('click', () => {
+    if (!selectionInput) return;
+    selectionInput.value = '';
+    renderSelectionPreview();
+  });
+  renderSelectionPreview();
+
   // Tab switching
 document.querySelectorAll('[data-pl-tab]').forEach(tab => {
   tab.addEventListener('click', () => {
@@ -1367,15 +1471,26 @@ document.querySelectorAll('[data-pl-tab]').forEach(tab => {
         'options:',
         Array.from(plSubtitleSelect.options).map(o => o.value)
       );
-    plSubtitleSelect.addEventListener('change', () => {
-      // No need to store in state for playlist as it's used directly in the download options
-    });
   }
 
   // Download actions
 document.querySelectorAll('[data-pl-action]').forEach(btn => {
   btn.addEventListener('click', () => {
     const action = btn.dataset.plAction;
+    let selectedPositions;
+    try {
+      selectedPositions = parsePlaylistSelectionForUi(
+        selectionInput?.value || '',
+        entries.length
+      );
+    } catch (error) {
+      toast(error.message, 'error');
+      return;
+    }
+    if (!selectedPositions.length) {
+      toast('Select at least one playlist video first.', 'error');
+      return;
+    }
 
     const options = {
       quality: btn.dataset.quality || '720',
@@ -1384,10 +1499,10 @@ document.querySelectorAll('[data-pl-action]').forEach(btn => {
 
     if (action === 'download_playlist_subs') {
       const langInput = document.getElementById('pl-subtitle-lang');
-      const selectedLang = (langInput?.value || '').trim() || 'en';
-
-      options.subLang = selectedLang;
-      options.subtitleLang = selectedLang;
+      const selectedLanguages = Array.from(langInput?.selectedOptions || [], option => option.value);
+      options.subtitleLanguages = selectedLanguages.length ? selectedLanguages : ['en'];
+      options.subLang = options.subtitleLanguages.join(',');
+      options.subtitleLang = options.subtitleLanguages[0];
       options.subtitles = true;
     }
 
@@ -1398,13 +1513,68 @@ document.querySelectorAll('[data-pl-action]').forEach(btn => {
       title: probe.title,
       options: {
         ...options,
+        playlistSelection: selectionInput?.value || '',
         playlistName: probe.title,
-        playlistTotal: Number.isFinite(Number(probe.itemCount)) ? Number(probe.itemCount) : undefined,
+        channelName: probe.uploader || '',
+        playlistTotal: selectedPositions.length,
         playlistDownloaded: 0
       }
     });
   });
 });
+}
+
+function parsePlaylistSelectionForUi(expression, maxPosition) {
+  const input = String(expression || '').trim();
+  if (!input) return [];
+  if (!Number.isSafeInteger(maxPosition) || maxPosition < 1) {
+    throw new Error('The playlist video list is unavailable.');
+  }
+
+  const selected = [];
+  const seen = new Set();
+  const addPosition = position => {
+    if (!Number.isSafeInteger(position) || position < 1 || position > maxPosition) {
+      throw new Error(`Video number must be between 1 and ${maxPosition}.`);
+    }
+    if (!seen.has(position)) {
+      seen.add(position);
+      selected.push(position);
+      if (selected.length > 10000) throw new Error('Select no more than 10000 videos at once.');
+    }
+  };
+
+  const tokens = input.split(',').map(token => token.trim()).filter(Boolean);
+  if (!tokens.length) throw new Error('Enter video numbers or ranges.');
+  for (const token of tokens) {
+    const range = /^(\d+)\s*-\s*(\d+)$/.exec(token);
+    if (range) {
+      const start = Number(range[1]);
+      const end = Number(range[2]);
+      if (start < 1 || end < 1 || start > maxPosition || end > maxPosition) {
+        throw new Error(`Video range "${token}" must be between 1 and ${maxPosition}.`);
+      }
+      const step = start <= end ? 1 : -1;
+      for (let position = start; ; position += step) {
+        addPosition(position);
+        if (position === end) break;
+      }
+    } else if (/^\d+$/.test(token)) {
+      addPosition(Number(token));
+    } else {
+      throw new Error(`Invalid video number or range: "${token}".`);
+    }
+  }
+  return selected;
+}
+
+function safeImageUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' ? url.href : '';
+  } catch {
+    return '';
+  }
 }
 
 // ── Web Stream Detection ──────────────────────────────────────────────────────
@@ -1843,10 +2013,11 @@ function renderIG(url) {
     startDownload({ url, action: 'download_reel', platform: 'instagram',
       title, options });
   });
-  document.getElementById('ig-dl-reel-audio')?.addEventListener('click', () => {
+  document.getElementById('ig-dl-reel-audio')?.addEventListener('click', async () => {
     const fmt = document.getElementById('ig-reel-audio-fmt')?.value || 'mp3';
+    const { title, options } = await getInstagramReelQueueTitle(url);
     startDownload({ url, action: 'download_reel_audio', platform: 'instagram',
-      title: 'IG Reel Audio', options: { format: fmt } });
+      title: `${title} Audio`, options: { ...options, format: fmt } });
   });
 
   // Photo / carousel downloads
@@ -1873,8 +2044,8 @@ function detectIGTypeFromUrl(url) {
   return 'unknown';
 }
 
-async function getInstagramPageUsername(url) {
-  if (!state.currentTabId || !chrome.scripting?.executeScript) return '';
+async function getInstagramPageIdentity(url) {
+  if (!state.currentTabId || !chrome.scripting?.executeScript) return {};
 
   try {
     const [result] = await chrome.scripting.executeScript({
@@ -1894,9 +2065,12 @@ async function getInstagramPageUsername(url) {
         ].filter(Boolean);
 
         for (const candidate of candidates) {
-          const handle = candidate.match(/^\s*[^(@]*\(@?([A-Za-z0-9._]{1,30})\)\s*[·•]\s*Instagram/i)
-            || candidate.match(/^\s*@?([A-Za-z0-9._]{1,30})\s+(?:on Instagram|[·•]\s*Instagram)\b/i);
-          if (handle) return handle[1];
+          const namedPage = candidate.match(/^\s*(.+?)\s*\(@?([A-Za-z0-9._]{1,30})\)\s*[·•]\s*Instagram/i);
+          if (namedPage) {
+            return { displayName: namedPage[1].trim(), username: namedPage[2] };
+          }
+          const handle = candidate.match(/^\s*@?([A-Za-z0-9._]{1,30})\s+(?:on Instagram|[·•]\s*Instagram)\b/i);
+          if (handle) return { displayName: '', username: handle[1] };
         }
 
         const reserved = new Set([
@@ -1908,45 +2082,48 @@ async function getInstagramPageUsername(url) {
           if (parts.length === 1 &&
               /^[A-Za-z0-9._]{1,30}$/.test(parts[0]) &&
               !reserved.has(parts[0].toLowerCase())) {
-            return parts[0];
+            const displayName = anchor.textContent?.trim() || '';
+            return {
+              displayName: displayName.toLowerCase() === parts[0].toLowerCase() ? '' : displayName,
+              username: parts[0]
+            };
           }
         }
 
-        return '';
+        return {};
       }
     });
-    return String(result?.result || '').trim();
+    return result?.result || {};
   } catch (error) {
     console.warn('Could not read the Instagram page username.', error);
-    return '';
+    return {};
   }
 }
 
 async function getInstagramReelQueueTitle(url) {
-  let username = await getInstagramPageUsername(url);
-  if (!username) {
+  let identity = await getInstagramPageIdentity(url);
+  if (!identity.username || !identity.displayName) {
     try {
       const metadata = await api('POST', '/probe/deep', { url, tabId: state.currentTabId });
-      username = String(metadata.uploader || '').trim().replace(/^@/, '');
+      identity = {
+        username: identity.username || String(metadata.uploaderId || metadata.channelId || metadata.uploader || '').trim().replace(/^@/, ''),
+        displayName: identity.displayName || String(metadata.uploader || metadata.channel || '').trim()
+      };
     } catch (error) {
       console.warn('Could not resolve Instagram reel uploader; using the default queue title.', error);
     }
   }
 
-  if (!username) return { title: 'IG Reel', options: {} };
-
-  const activeReels = state.queue.filter(item =>
-    item.platform === 'instagram' &&
-    item.action === 'download_reel' &&
-    (item.status === 'queued' || item.status === 'downloading') &&
-    String(item.options?.instagramUsername || '').toLocaleLowerCase() === username.toLocaleLowerCase()
-  );
-  const existing = activeReels.find(item => item.url === url);
-  const title = existing?.title || (activeReels.length
-    ? `${username}_${activeReels.length + 1}`
-    : username);
-
-  return { title, options: { instagramUsername: username } };
+  const username = String(identity.username || '').trim();
+  const displayName = String(identity.displayName || '').trim();
+  const title = displayName || username || 'IG Reel';
+  return {
+    title,
+    options: {
+      ...(username ? { instagramUsername: username } : {}),
+      ...(displayName ? { instagramDisplayName: displayName } : {})
+    }
+  };
 }
 
 // Legacy stub — no longer used but kept to avoid reference errors
@@ -2233,7 +2410,9 @@ async function hydrateOfflineQueue() {
 }
 
 function updateQueueBadge() {
-  const active = state.queue.filter(i => i.status === 'queued' || i.status === 'downloading').length;
+  const active = state.queue.filter(i =>
+    i.status === 'queued' || i.status === 'retry_wait' || i.status === 'downloading'
+  ).length;
   const badge = document.getElementById('queue-count');
   badge.textContent = active;
   badge.style.display = active > 0 ? 'inline-flex' : 'none';
@@ -2313,9 +2492,12 @@ function renderQueue() {
   list.innerHTML = items.map(item => {
     const statusClass = item.status;
     const pct = item.progress?.percent || 0;
-    const isActive = item.status === 'downloading';
+    const isActive = item.status === 'queued' || item.status === 'retry_wait' || item.status === 'downloading';
     const isDone = item.status === 'complete';
     const isFailed = item.status === 'failed';
+    const hasOutput = Boolean(item.file && (
+      isDone || (isFailed && item.completedVideos?.length)
+    ));
     const countText = renderDownloadCount(item);
     const downloadCount = countText
       ? `<span class="qi-download-count">${countText}</span>`
@@ -2336,12 +2518,14 @@ function renderQueue() {
         <span class="qi-speed">${item.progress?.detail || [item.progress?.speed, item.progress?.eta ? `ETA ${item.progress.eta}` : ''].filter(Boolean).join(' · ')}</span>
         <span class="qi-percent">${item.progress?.percent || 0}%</span>
       </div>
-      ${item.error ? `<div style="font-size:11px;color:var(--red);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${item.error}">${item.error}</div>` : ''}
+      ${item.error ? `<div style="font-size:11px;color:var(--red);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escHtml(item.error)}">${escHtml(item.error)}</div>` : ''}
+      ${item.warning ? `<div style="font-size:11px;color:var(--yellow);margin-top:4px" title="${escHtml(item.warning)}">${escHtml(item.warning)}</div>` : ''}
+      ${(item.options?.failedVideos || []).map(video => `<div style="font-size:10px;color:var(--red);margin-top:3px" title="${escHtml(video.error || '')}">${escHtml(video.position)}. ${escHtml(video.title || 'Video')}: ${escHtml(video.error || 'Failed')}</div>`).join('')}
       <div class="qi-actions">
         ${isFailed || item.status === 'cancelled' ? `<button class="qi-btn success" data-qaction="retry" data-id="${item.id}">${icon('retry', 12)} Retry</button>` : ''}
-        ${isDone && item.file ? `<button class="qi-btn" data-qaction="open-file" data-id="${item.id}" data-file="${item.file}">Open File</button>` : ''}
-        ${isDone && item.folder ? `<button class="qi-btn" data-qaction="open-folder" data-id="${item.id}" data-folder="${item.folder}">Open Folder</button>` : ''}
-        ${isDone && item.file && !item.folder ? `<button class="qi-btn" data-qaction="open-folder" data-id="${item.id}" data-file="${item.file}">Open Folder</button>` : ''}
+        ${hasOutput ? `<button class="qi-btn" data-qaction="open-file" data-id="${item.id}" data-file="${escHtml(item.file)}">Open File</button>` : ''}
+        ${hasOutput && item.folder ? `<button class="qi-btn" data-qaction="open-folder" data-id="${item.id}" data-folder="${escHtml(item.folder)}">Open Folder</button>` : ''}
+        ${hasOutput && !item.folder ? `<button class="qi-btn" data-qaction="open-folder" data-id="${item.id}" data-file="${escHtml(item.file)}">Open Folder</button>` : ''}
         ${!isDone && !isFailed && item.status !== 'cancelled' ? `<button class="qi-btn danger" data-qaction="cancel" data-id="${item.id}">${icon('x', 11)} Cancel</button>` : ''}
         ${isDone || isFailed || item.status === 'cancelled' ? `<button class="qi-btn danger" data-qaction="remove" data-id="${item.id}">${icon('x', 11)}</button>` : ''}
       </div>
@@ -2476,7 +2660,8 @@ function renderSettings() {
       <div class="settings-section">
         <div class="settings-section-title">Download Location</div>
         <div class="folder-row">
-          <input class="settings-input" data-section="youtube" data-key="downloadFolder" value="${yt.downloadFolder || ''}">
+          <div class="settings-sub">Saved automatically for future server-backed downloads.</div>
+          <input class="settings-input" data-section="youtube" data-key="downloadFolder" value="${escapeQueueTitle(yt.downloadFolder || '')}">
         </div>
       </div>
       <div class="settings-section">
@@ -2541,7 +2726,8 @@ function renderSettings() {
       <div class="settings-section">
         <div class="settings-section-title">Download Location</div>
         <div class="folder-row">
-          <input class="settings-input" data-section="instagram" data-key="downloadFolder" value="${ig.downloadFolder || ''}">
+          <div class="settings-sub">Saved automatically for future server-backed downloads.</div>
+          <input class="settings-input" data-section="instagram" data-key="downloadFolder" value="${escapeQueueTitle(ig.downloadFolder || '')}">
         </div>
       </div>
       <div class="settings-section">
@@ -2592,7 +2778,8 @@ function renderSettings() {
       <div class="settings-section">
         <div class="settings-section-title">Download Location</div>
         <div class="folder-row">
-          <input class="settings-input" data-section="generic" data-key="downloadFolder" value="${gen.downloadFolder || ''}">
+          <div class="settings-sub">Saved automatically for future server-backed downloads.</div>
+          <input class="settings-input" data-section="generic" data-key="downloadFolder" value="${escapeQueueTitle(gen.downloadFolder || '')}">
         </div>
       </div>
       <div class="settings-section">
@@ -2702,7 +2889,7 @@ function renderSettings() {
           <span style="font-size:12px;color:${state.serverOnline ? 'var(--green)' : 'var(--red)'}">${state.serverOnline ? '● Online' : '● Offline'}</span>
         </div>
         <div style="font-size:11px;color:var(--text3);margin-top:4px">
-          Run <code style="background:var(--bg3);padding:2px 5px;border-radius:3px;color:var(--accent)">node index.js</code> in the server folder to start.
+          The local server starts when you open this popup and shuts down after it is idle.
         </div>
       </div>
       <div class="settings-section" style="margin-top:12px">
@@ -2769,17 +2956,7 @@ function renderSettings() {
         const cookieCount = cookiesTxt.split('\n').filter(l => l && !l.startsWith('#')).length;
 
         // Send to backend for injection
-        const response = await fetch('http://127.0.0.1:7272/cookies/inject', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cookies: cookiesTxt })
-        });
-
-        if (!response.ok) {
-          throw new Error(`Server error: ${response.status}`);
-        }
-
-        const result = await response.json();
+        const result = await api('POST', '/cookies/inject', { cookies: cookiesTxt });
 
         if (result.ok) {
           // Update status
@@ -2866,7 +3043,7 @@ async function init() {
       state.settings = await api('GET', '/settings');
       applyURLInputMode(state.settings?.app?.urlInputMode || false);
       // Initialize subtitle language state
-      state.ytSubtitleLang = undefined;
+      state.ytSubtitleLanguages = undefined;
     } catch {}
 
     // Detect current tab

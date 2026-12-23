@@ -1,0 +1,90 @@
+name: Native host release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+        working-directory: server
+      - run: npm audit
+        working-directory: server
+      - run: npm test
+        working-directory: server
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build native-host/GrabIt.NativeHost.csproj --configuration Release
+  build:
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-arm64, osx-x64, osx-arm64, linux-x64, linux-arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet publish native-host/GrabIt.NativeHost.csproj --configuration Release --runtime ${{ matrix.rid }} --self-contained true -p:PublishSingleFile=true --output publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-${{ matrix.rid }}
+          path: publish/
+          if-no-files-found: error
+
+  windows-setup:
+    needs: validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build compact Windows setup and native host
+        shell: pwsh
+        run: ./scripts/build-windows-setup.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: GrabItSetup.exe
+          if-no-files-found: error
+
+  package:
+    needs: [build, windows-setup]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded-hosts
+      - name: Create per-platform source bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp downloaded-hosts/windows-setup/GrabItSetup.exe ./GrabItSetup.exe
+          for rid in win-x64 win-arm64 osx-x64 osx-arm64 linux-x64 linux-arm64; do
+            if [[ "$rid" == "win-x64" ]]; then
+              zip -qr "GrabIt-$rid.zip" GrabItSetup.exe README.md LICENSE PRIVACY.md SECURITY.md install-windows.bat scripts bootstrapper native-host/GrabIt.NativeHost.csproj native-host/Program.cs server extension -x '*/node_modules/*' '*/data/*' '*/cache/*' 'logs/*'
+              continue
+            fi
+            mkdir -p "native-host/publish/$rid"
+            cp "downloaded-hosts/host-$rid/GrabitServer"* "native-host/publish/$rid/"
+            zip -qr "GrabIt-$rid.zip" README.md LICENSE PRIVACY.md SECURITY.md install-windows.bat scripts native-host/GrabIt.NativeHost.csproj native-host/Program.cs "native-host/publish/$rid" server extension -x '*/node_modules/*' '*/data/*' '*/cache/*' 'logs/*'
+          done
+          sha256sum GrabItSetup.exe GrabIt-*.zip > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            GrabItSetup.exe
+            GrabIt-*.zip
+            SHA256SUMS.txt

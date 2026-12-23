@@ -966,10 +966,176 @@ async function scanDomOfTab(tabId) {
 
 
 
-chrome.notifications.onButtonClicked.addListener((notifId, btnIndex) => {
-  const id = notifId.replace(/^(dl_|err_)/, '');
-  chrome.runtime.sendMessage({ type: 'notification_action', id, action: btnIndex === 0 ? 'open_file' : 'open_folder' }).catch(() => {});
+const DOWNLOAD_NOTIFICATION_TARGETS = 'grabit_download_notification_targets_v1';
+const GRABIT_NATIVE_HOST = 'com.grabit.native';
+let downloadNotificationSocket = null;
+let downloadNotificationReconnect = null;
+let downloadNotificationKeepalive = null;
+let nativeHostPort = null;
+let nativeServerToken = null;
+let nativeRequestSequence = 0;
+const nativeRequests = new Map();
+
+function startNativeServer() {
+  return new Promise((resolve, reject) => {
+    try {
+      if (!nativeHostPort) {
+        nativeHostPort = chrome.runtime.connectNative(GRABIT_NATIVE_HOST);
+        nativeHostPort.onMessage.addListener(response => {
+          const pending = nativeRequests.get(String(response?.id));
+          if (!pending) return;
+          clearTimeout(pending.timeout);
+          nativeRequests.delete(String(response.id));
+          if (response.ok && response.token) {
+            nativeServerToken = response.token;
+            pending.resolve(response.token);
+          }
+          else pending.reject(new Error(response?.error || 'Native host could not start the GrabIt server.'));
+        });
+        nativeHostPort.onDisconnect.addListener(() => {
+          const reason = chrome.runtime.lastError?.message || 'Native host disconnected.';
+          nativeHostPort = null;
+          nativeServerToken = null;
+          for (const pending of nativeRequests.values()) {
+            clearTimeout(pending.timeout);
+            pending.reject(new Error(reason));
+          }
+          nativeRequests.clear();
+        });
+      }
+
+      const id = String(++nativeRequestSequence);
+      const timeout = setTimeout(() => {
+        nativeRequests.delete(id);
+        reject(new Error('Timed out while starting the GrabIt server.'));
+      }, 65000);
+      nativeRequests.set(id, { resolve, reject, timeout });
+      nativeHostPort.postMessage({ id, command: 'start' });
+    } catch (error) {
+      reject(new Error(`GrabIt native host is unavailable: ${error.message}`));
+    }
+  });
+}
+
+async function serverFetch(url, options = {}, { startIfNeeded = true } = {}) {
+  const token = startIfNeeded
+    ? await startNativeServer()
+    : nativeServerToken;
+  if (!token) throw new Error('GrabIt server is offline; open the extension to start it.');
+  const headers = new Headers(options.headers || {});
+  headers.set('Authorization', `Bearer ${token}`);
+  return fetch(url, { ...options, headers });
+}
+
+async function openDownloadNotificationTarget(notificationId, action) {
+  try {
+    const stored = await chrome.storage.local.get(DOWNLOAD_NOTIFICATION_TARGETS);
+    const target = stored[DOWNLOAD_NOTIFICATION_TARGETS]?.[notificationId];
+    if (!target) return;
+    const response = await serverFetch(`http://127.0.0.1:7272/download/${action === 'open_file' ? 'open-file' : 'open-folder'}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(action === 'open_file'
+        ? { filePath: target.file }
+        : { folderPath: target.folder, filePath: target.file })
+    }, { startIfNeeded: false });
+    if (!response.ok) throw new Error(`Open target request failed (${response.status}): ${await response.text()}`);
+  } catch (error) {
+    console.warn('[Download notification] Could not open completed download:', error.message);
+  }
+}
+
+chrome.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
+  void openDownloadNotificationTarget(notificationId, buttonIndex === 0 ? 'open_file' : 'open_folder');
 });
+
+chrome.notifications.onClicked.addListener(notificationId => {
+  void openDownloadNotificationTarget(notificationId, 'open_file');
+});
+
+chrome.notifications.onClosed.addListener(notificationId => {
+  chrome.storage.local.get(DOWNLOAD_NOTIFICATION_TARGETS).then(stored => {
+    const targets = stored[DOWNLOAD_NOTIFICATION_TARGETS] || {};
+    if (!targets[notificationId]) return;
+    delete targets[notificationId];
+    return chrome.storage.local.set({ [DOWNLOAD_NOTIFICATION_TARGETS]: targets });
+  }).catch(error => console.warn('[Download notification] Could not clear notification target:', error.message));
+});
+
+async function showDownloadNotification(message) {
+  try {
+    const response = await serverFetch('http://127.0.0.1:7272/settings', {}, { startIfNeeded: false });
+    if (!response.ok) throw new Error(`Settings request failed (${response.status})`);
+    const settings = await response.json();
+    if (settings.app?.notificationsEnabled === false) return;
+
+    const notificationId = message.type === 'download_video_complete'
+      ? `vid_${message.id}_${message.position || 0}_${message.videoId}`
+      : `dl_${message.id}`;
+    const targets = (await chrome.storage.local.get(DOWNLOAD_NOTIFICATION_TARGETS))[DOWNLOAD_NOTIFICATION_TARGETS] || {};
+    targets[notificationId] = { file: message.file || '', folder: message.folder || '' };
+    await chrome.storage.local.set({ [DOWNLOAD_NOTIFICATION_TARGETS]: targets });
+
+    const channelName = String(message.channelName || message.title || 'YouTube').slice(0, 100);
+    const title = message.type === 'download_video_complete' ? channelName : 'Download complete';
+    const body = message.type === 'download_video_complete'
+      ? `${channelName} video is downloaded successfully.`
+      : `${channelName} video is downloaded successfully.`;
+    chrome.notifications.create(notificationId, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title,
+      message: body,
+      buttons: [{ title: 'Open file' }, { title: 'Open folder' }],
+      priority: 1
+    }, createdId => {
+      if (chrome.runtime.lastError) {
+        console.warn('[Download notification] Could not create notification:', chrome.runtime.lastError.message);
+      }
+    });
+  } catch (error) {
+    console.warn('[Download notification] Could not notify about completed download:', error.message);
+  }
+}
+
+function connectDownloadNotifications(token) {
+  if (downloadNotificationSocket &&
+      [WebSocket.OPEN, WebSocket.CONNECTING].includes(downloadNotificationSocket.readyState)) return;
+  try {
+    const socket = new WebSocket('ws://127.0.0.1:7272', [`grabit-auth-${token}`]);
+    downloadNotificationSocket = socket;
+    socket.onopen = () => {
+      clearTimeout(downloadNotificationReconnect);
+      clearInterval(downloadNotificationKeepalive);
+      downloadNotificationKeepalive = setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) socket.send('keepalive');
+      }, 20000);
+    };
+    socket.onmessage = event => {
+      try {
+        const message = JSON.parse(event.data);
+        if (message.type === 'download_video_complete' ||
+            (message.type === 'download_complete' &&
+             message.platform === 'youtube' &&
+             !message.action?.startsWith('download_playlist'))) {
+          void showDownloadNotification(message);
+        }
+      } catch (error) {
+        console.warn('[Download notification] Could not process server event:', error.message);
+      }
+    };
+    socket.onclose = () => {
+      clearInterval(downloadNotificationKeepalive);
+      downloadNotificationKeepalive = null;
+      if (downloadNotificationSocket === socket) downloadNotificationSocket = null;
+      downloadNotificationReconnect = setTimeout(() => connectDownloadNotifications(token), 5000);
+    };
+    socket.onerror = () => socket.close();
+  } catch (error) {
+    console.warn('[Download notification] Could not connect to GrabIt server:', error.message);
+    downloadNotificationReconnect = setTimeout(() => connectDownloadNotifications(token), 5000);
+  }
+}
 
 // Browser downloads continue after the extension worker sleeps. Reflect their
 // authoritative lifecycle in the same queue used by server-backed downloads.
@@ -2044,7 +2210,7 @@ function startOfflineStreamDownload(tabId, streamUrl, variantId) {
 async function enqueueServerStreamDownload(stream) {
   let response;
   try {
-    response = await fetch('http://127.0.0.1:7272/download/start', {
+    response = await serverFetch('http://127.0.0.1:7272/download/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2068,6 +2234,18 @@ async function enqueueServerStreamDownload(stream) {
 
 // ── Message router ────────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+
+  if (msg?.type === 'GRABIT_START_SERVER') {
+    if (sender.tab || sender.url !== chrome.runtime.getURL('pages/popup.html')) {
+      sendResponse({ ok: false, error: 'Only GrabIt extension pages can start the local server.' });
+      return false;
+    }
+    startNativeServer().then(token => {
+      connectDownloadNotifications(token);
+      sendResponse({ ok: true, token });
+    }, error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
 
   // VDown-compatible dedicated detectors (Vimeo, VK, Bilibili, etc.).
   // Their parsed manifests contain the real rendition list, including URLs that

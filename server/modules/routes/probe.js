@@ -31,6 +31,20 @@ function _scanId(tabId, playlistId) {
   return `tab-${tabId}:${playlistId || 'unknown'}`;
 }
 
+function _publicProbeResult(result) {
+  const { entries, ...safe } = result;
+  if (Array.isArray(entries)) {
+    safe.entries = entries.map((entry, index) => ({
+      position: index + 1,
+      id: entry.id,
+      title: entry.title || `Video ${index + 1}`,
+      thumbnail: entry.thumbnail || entry.thumbnails?.at(-1)?.url || null,
+      duration: entry.duration || 0
+    }));
+  }
+  return safe;
+}
+
 function _startEnrichment(playlistResult, tabId, scanId) {
   if (!playlistResult.entries?.length || !playlistResult.enriching) return;
   if (!scanId) return;
@@ -65,6 +79,8 @@ function _startEnrichment(playlistResult, tabId, scanId) {
 }
 
 // Stage 1: Instant URL analysis
+router.hasActiveEnrichment = () => activeEnrichments.size > 0;
+
 router.get('/quick', (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'url required' });
@@ -105,7 +121,7 @@ router.post('/deep', async (req, res) => {
       error: result.error || null
     });
 
-    if (tabId) broadcastProbeResult(tabId, result);
+    if (tabId) broadcastProbeResult(tabId, _publicProbeResult(result));
     if ((result.contentType === 'playlist' || result.contentType === 'mix_playlist') && sizeMode === 'Q') {
       const scanId = _scanId(tabId, result.playlistId || result.title || url);
       let existing = playlistStore.get(scanId);
@@ -120,7 +136,7 @@ router.post('/deep', async (req, res) => {
         if (existing.scanStatus === 'scanning' && !activeEnrichments.has(scanId)) {
           _startEnrichment(existing, tabId, scanId);
         }
-        const { entries: _entries, ...safeExisting } = existing;
+        const safeExisting = _publicProbeResult(existing);
         if (tabId) broadcastProbeResult(tabId, safeExisting);
         return res.json(safeExisting);
       }
@@ -143,11 +159,11 @@ router.post('/deep', async (req, res) => {
       });
 
       if (hasEntries) _startEnrichment(scanState, tabId, scanId);
-      const { entries: _entries, ...safe } = scanState;
+      const safe = _publicProbeResult(scanState);
       return res.json(safe);
     }
 
-    const { entries: _entries, ...safe } = result;
+    const safe = _publicProbeResult(result);
     res.json(safe);
   } catch (e) {
     log.error('POST /deep', 'Probe threw an exception', {

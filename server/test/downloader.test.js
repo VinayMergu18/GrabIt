@@ -4,7 +4,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const {
   formatGalleryDlFailure,
-  isGalleryDlFailureFatal
+  isGalleryDlFailureFatal,
+  classifyDownloadError
 } = require('../modules/downloader');
 
 test('gallery-dl urllib3 compatibility errors include the actionable cause', () => {
@@ -37,4 +38,24 @@ test('gallery-dl exit code 1 with downloaded files remains a partial success', (
 
 test('gallery-dl exit code 1 for already-existing files is not treated as fatal', () => {
   assert.equal(isGalleryDlFailureFatal(1, 0, 'File already exists; skipping'), false);
+});
+
+test('download errors distinguish transient failures from non-retryable availability errors', () => {
+  assert.deepEqual(classifyDownloadError(new Error('HTTP Error 429: Too Many Requests')), {
+    retryable: true,
+    category: 'rate_limit',
+    delayMs: 30000
+  });
+  assert.equal(classifyDownloadError(new Error('ECONNRESET')).category, 'network');
+  assert.equal(classifyDownloadError(new Error('Video is private')).retryable, false);
+  assert.equal(classifyDownloadError(new Error('Requested format is not available')).retryable, false);
+});
+
+test('HTTP 403 is classified for a single alternate YouTube extraction attempt', () => {
+  assert.deepEqual(classifyDownloadError(new Error('HTTP Error 403: Forbidden')), {
+    retryable: true,
+    category: 'forbidden',
+    delayMs: 5000,
+    alternateExtractor: true
+  });
 });
